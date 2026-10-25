@@ -1,0 +1,353 @@
+classDiagram
+  class ConflictDialog {
+    ACTION_RENAME : int
+    ACTION_REPLACE : int
+    ACTION_SKIP : int
+    conflicts : list[tuple[str, str, int, bool]]
+    dest_dir : str
+    source_dir : str
+    get_files_to_copy() list[tuple[str, str, int]]
+  }
+  class CopyThread {
+    BUFFER_SIZE : int
+    MAX_WORKERS : int
+    SPEED_INTERVAL : float
+    conflicts : list[tuple[str, str, int, bool]]
+    current_file
+    dest_dir : str
+    file_status
+    files : list
+    finished
+    handle_conflicts : bool
+    progress
+    speed_update
+    cancel()
+    is_paused() bool
+    pause()
+    resolve_file_entry(file_entry, dest_dir: str)
+    resume()
+    run()
+  }
+  class DeleteThread {
+    current_file
+    error
+    files : list[tuple[str, int, str]]
+    finished
+    force_permanent : bool
+    progress
+    cancel()
+    run()
+  }
+  class DiffCompareThread {
+    MAX_CLASSIFY : int
+    dir_a
+    dir_b
+    error
+    files_a
+    files_b
+    finished
+    progress
+    skip_hash : bool
+    status
+    cancel()
+    run()
+  }
+  class DiffScanThread {
+    MAX_FILES : int
+    count_progress
+    dir_a
+    dir_b
+    error
+    ext_exclude : set
+    ext_include : set
+    finished
+    max_bytes
+    min_bytes
+    progress
+    cancel()
+    run()
+  }
+  class DiffWindow {
+    browse_a_btn
+    browse_b_btn
+    cancel_btn
+    compare_thread : NoneType
+    current_filter : str
+    delete_btn
+    delete_thread : NoneType
+    deselect_all_btn
+    diff_entries : list
+    dir_a : str
+    dir_a_edit
+    dir_a_label
+    dir_b : str
+    dir_b_edit
+    dir_b_label
+    ext_exclude_edit
+    ext_include_edit
+    folder_combo
+    fullscreen_btn
+    max_spin
+    max_unit
+    min_spin
+    min_unit
+    move_btn
+    move_dest_btn
+    move_dest_edit
+    move_thread : NoneType
+    progress_bar
+    scan_btn
+    scan_results_a : list
+    scan_results_b : list
+    scan_thread : NoneType
+    select_a_btn
+    select_all_btn
+    select_b_btn
+    selection_label
+    skip_hash_cb
+    status_bar
+    status_label
+    summary_label
+    table
+    closeEvent(event)
+    keyPressEvent(event)
+  }
+  class DuplicateDialog {
+    deselect_all_btn
+    groups : list[dict]
+    keep_first_all_btn
+    keep_last_all_btn
+    prev_checked : set[int]
+    select_all_btn
+    source_dir : str
+    get_selections() dict[int, bool]
+  }
+  class FileCopierWindow {
+    add_dir_btn
+    cancel_btn
+    clear_dirs_btn
+    copy_btn
+    copy_thread : NoneType, Optional[CopyThread]
+    dedup_btn
+    dedup_mode
+    deselect_all_btn
+    dest_btn
+    dest_edit
+    diff_btn
+    dup_groups : list[dict]
+    dup_indices : set[int]
+    dup_summary_label
+    filter_clear_btn
+    filter_edit
+    filter_exclude_btn
+    filter_select_btn
+    fullscreen_btn
+    hash_thread : NoneType, Optional[HashThread]
+    manage_dup_btn
+    max_spin
+    max_unit
+    min_spin
+    min_unit
+    multi_dir_btn
+    pause_btn
+    progress_bar
+    remove_dir_btn
+    rename_btn
+    result_label
+    scan_btn
+    scan_results : list[tuple[str, int]]
+    scan_thread : NoneType, Optional[ScanThread]
+    select_all_btn
+    selection_label
+    speed_label
+    src_list
+    status_bar
+    table
+    closeEvent(event)
+    keyPressEvent(event)
+  }
+  class HashThread {
+    current_file
+    error
+    files : list
+    finished
+    progress
+    source_dir : str
+    cancel()
+    is_paused() bool
+    pause()
+    resume()
+    run()
+  }
+  class MoveThread {
+    current_file
+    dest_dir : str
+    error
+    files : list[tuple[str, int, str]]
+    finished
+    progress
+    cancel()
+    run()
+  }
+  class MultiDirDedupWindow {
+    add_dir_btn
+    cancel_btn
+    clear_dirs_btn
+    compare_mode
+    delete_btn
+    delete_thread : NoneType, Optional[DeleteThread]
+    deselect_all_btn
+    dir_actions_layout
+    dir_actions_widget
+    dup_groups : list[dict]
+    exclude_add_btn
+    exclude_clear_btn
+    exclude_dirs : list[str]
+    exclude_list
+    exclude_remove_btn
+    fullscreen_btn
+    groups_layout
+    hash_thread : NoneType, Optional[MultiDirHashThread]
+    invert_select_btn
+    keep_first_all_btn
+    keep_last_all_btn
+    max_spin
+    max_unit
+    min_spin
+    min_unit
+    move_btn
+    move_dest_btn
+    move_dest_edit
+    move_thread : NoneType, Optional[MoveThread]
+    progress_bar
+    remove_dir_btn
+    scan_btn
+    scan_results : list[tuple[str, int, str]]
+    scan_thread : NoneType, Optional[MultiDirScanThread]
+    scroll_content
+    select_all_btn
+    selection_label
+    source_dirs : list[str]
+    src_list
+    status_bar
+    status_label
+    summary_label
+    closeEvent(event)
+    keyPressEvent(event)
+  }
+  class MultiDirHashThread {
+    current_file
+    error
+    files : list
+    finished
+    mode : int
+    progress
+    cancel()
+    run()
+  }
+  class MultiDirScanThread {
+    error
+    exclude_dirs : list
+    finished
+    max_bytes : int
+    min_bytes : int
+    source_dirs : list[str]
+    cancel()
+    run()
+  }
+  class RenamePreviewDialog {
+    deselect_all_btn
+    files : list[tuple]
+    filter_all_btn
+    filter_changed_btn
+    filter_conflict_btn
+    pattern : str
+    pattern_label
+    rename_dir : str
+    select_all_btn
+    summary_label
+    table
+    get_rename_pairs() list[tuple[str, str]]
+  }
+  class RenameScanThread {
+    error
+    finished
+    target_dir : str
+    cancel()
+    run()
+  }
+  class RenameThread {
+    current_file
+    finished
+    progress
+    rename_pairs : list[tuple[str, str]]
+    cancel()
+    run()
+  }
+  class RenameWindow {
+    SORT_MODES : list
+    apply_btn
+    btn_date
+    btn_exif
+    btn_ext
+    btn_index
+    btn_name
+    btn_parent
+    btn_text_insert
+    btn_video
+    cancel_btn
+    date_menu
+    dir_btn
+    dir_edit
+    exif_menu
+    fullscreen_btn
+    help_btn
+    index_menu
+    pattern_edit
+    preview_btn
+    progress_bar
+    rename_files : list[tuple[str, int, float]]
+    rename_history : list[tuple[str, str]]
+    rename_pending : list[tuple[str, str]]
+    rename_thread : NoneType, Optional[RenameThread]
+    scan_btn
+    scan_thread : NoneType, Optional[RenameScanThread]
+    sort_combo
+    status_bar
+    status_label
+    summary_label
+    table
+    target_dir : str
+    text_input
+    undo_btn
+    video_menu
+    closeEvent(event)
+    keyPressEvent(event)
+  }
+  class ScanThread {
+    error
+    finished
+    max_bytes : int
+    min_bytes : int
+    source_dirs : list[str]
+    cancel()
+    run()
+  }
+  class _DeviceSeekPenaltyDescriptor {
+  }
+  class _StoragePropertyQuery {
+  }
+  DeleteThread --* MultiDirDedupWindow : delete_thread
+  DeleteThread --* DiffWindow : delete_thread
+  HashThread --* FileCopierWindow : hash_thread
+  MoveThread --* MultiDirDedupWindow : move_thread
+  MoveThread --* DiffWindow : move_thread
+  MultiDirHashThread --* MultiDirDedupWindow : hash_thread
+  MultiDirScanThread --* MultiDirDedupWindow : scan_thread
+  DiffCompareThread --* DiffWindow : compare_thread
+  DiffScanThread --* DiffWindow : scan_thread
+  CopyThread --* FileCopierWindow : copy_thread
+  CopyThread --* FileCopierWindow : copy_thread
+  ScanThread --* FileCopierWindow : scan_thread
+  RenameScanThread --* RenameWindow : scan_thread
+  RenameThread --* RenameWindow : rename_thread

@@ -1,0 +1,38 @@
+classDiagram
+  class app_runtime {
+  }
+  class dedup {
+  }
+  class diff {
+  }
+  class disk_utils {
+  }
+  class main {
+  }
+  class recent_dirs {
+  }
+  class rename {
+  }
+  class theme {
+  }
+  class utils {
+  }
+  dedup --> app_runtime
+  dedup --> disk_utils
+  dedup --> recent_dirs
+  dedup --> utils
+  diff --> app_runtime
+  diff --> dedup
+  diff --> disk_utils
+  diff --> recent_dirs
+  diff --> utils
+  main --> app_runtime
+  main --> dedup
+  main --> diff
+  main --> recent_dirs
+  main --> rename
+  main --> theme
+  main --> utils
+  rename --> app_runtime
+  rename --> recent_dirs
+  rename --> utils

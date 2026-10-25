@@ -1,0 +1,39 @@
+# Python environments and generated caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Packaging output and local QA data
+build/
+dist/
+.qa_runtime/
+/test_source/
+/test_dest/
+/test_dir_a/
+/test_dir_b/
+/test_dir_c/
+
+# Local runtime data and diagnostics
+_hash_cache.pkl
+*_crash.txt
+*.log
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Editor and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

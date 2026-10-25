@@ -1,0 +1,42 @@
+[
+  {
+    "Path": "C:\\cc\\file-copier\\main.py",
+    "Hash": "E2929ED0D080B82F032B779DCDDE21E312FEBE0D86213A83C365822008F83D1B"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\dedup.py",
+    "Hash": "9437E682310EC5C08C2DF22214BCF103B86D14ED81C4BAC7B605AE6551C1FBE3"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\rename.py",
+    "Hash": "EB0E8CBF616145DBAD9DAE72081AE074B3F0CC8C5D973171FCEA9BF97AB1499E"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\diff.py",
+    "Hash": "627CA6B8C5A51B5B76C8F2D2860A8DDE931A306EE11D16122A2BADCD9DD42803"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\theme.py",
+    "Hash": "FE871BAD9978251C676C7B7BC9DD8832B641D650C7850C1191694B9725308F07"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\utils.py",
+    "Hash": "4C1CA9176F12A3EC1A0E11379609B22DC4C23A29D1094FF65C8EE15A37269418"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\recent_dirs.py",
+    "Hash": "761C5B016D0E4806952371FACF0B23E23A4F9A022FB2DEEC30ADE98AF42FE7C7"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\app_runtime.py",
+    "Hash": "D183E45E68456DBCA29151D1D554D43DA89C95A71F4F56C2565732CC6390AB21"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\disk_utils.py",
+    "Hash": "88A3747EF7FF1F0C06AF43032C930645681ABD1E3D3092925768CC44A6845738"
+  },
+  {
+    "Path": "C:\\cc\\file-copier\\requirements.txt",
+    "Hash": "C42F763961F4264867D93C5AD4E4A93BDCDBD49AFA355482BA39F87BA8E8573B"
+  }
+]
