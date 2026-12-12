@@ -14,24 +14,27 @@ from PyQt6.QtWidgets import (
     QPushButton, QLineEdit, QLabel, QTableWidget, QTableWidgetItem,
     QHeaderView, QProgressBar, QFileDialog, QComboBox, QCheckBox,
     QMessageBox, QGroupBox, QAbstractItemView, QStatusBar, QMenu,
-    QFrame, QSizePolicy, QDialog,
+    QFrame, QSizePolicy, QDialog, QStyle, QStyleOptionViewItem, QStyledItemDelegate,
 )
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter
 
 from utils import SIZE_UNITS, parse_size, format_size, format_count
-from dedup import compute_file_hash, DeleteThread, MoveThread, save_hash_cache
+from photo_preview import PHOTO_EXTENSIONS, attach_photo_previews
+from task_center import track, remember_result
+from operation_results import completion_text, open_destination
+from dedup import compute_file_hash, DeleteThread, MoveThread
 from recent_dirs import select_directory, remember_directory
 from app_runtime import cancel_and_wait_for_threads
 from disk_utils import LARGE_FILE_HASH_THRESHOLD, StorageAwareHashExecutor
-from theme import make_header, icon, style_table, attach_empty_state
+from theme import make_header, icon, style_table, attach_empty_state, card
 from operation_results import (
     describe_file_error, summarize_results, OperationResultsDialog,
 )
 from directory_widgets import DirectoryLineEdit
 from fill import (
-    FillSafetyError, FillCopyThread, FillPlanDialog, build_fill_plan,
-    validate_roots, validated_relative, _joined, _snapshot, _same_snapshot,
+    FillSafetyError, FillCopyThread, FillPlanDialog, build_fill_plan, summarize_fill_plan, style_fill_button,
+    validate_roots, validated_relative, _joined, _snapshot, _same_snapshot, target_classification, MISSING,
 )
 from diff_fill import build_diff_fill_records
 from task_guard import reserve_paths
@@ -53,11 +56,12 @@ _FILTER_KEYS = ["全部", STATUS_ONLY_IN_A, STATUS_ONLY_IN_B, STATUS_CONTENT_DIF
                 STATUS_UNVERIFIED]
 
 _STATUS_COLORS = {
-    STATUS_ONLY_IN_A: ("#1565C0", "#E3F2FD"),
-    STATUS_ONLY_IN_B: ("#E65100", "#FFF3E0"),
-    STATUS_CONTENT_DIFF: ("#C62828", "#FFEBEE"),
-    STATUS_UNVERIFIED: ("#946323", "#FFF4DB"),
+    STATUS_ONLY_IN_A: ("#087667", "#DFF4ED"),
+    STATUS_ONLY_IN_B: ("#315FB8", "#E8F0FE"),
+    STATUS_CONTENT_DIFF: ("#B04038", "#FDEBE9"),
+    STATUS_UNVERIFIED: ("#925306", "#FFF2D9"),
 }
+_SIDE_COLORS = {'A': _STATUS_COLORS[STATUS_ONLY_IN_A], 'B': _STATUS_COLORS[STATUS_ONLY_IN_B]}
 
 COL_CHECK = 0
 COL_NAME = 1
@@ -66,6 +70,38 @@ COL_SIZE = 3
 COL_STATUS = 4
 COL_DIR_A = 5
 COL_DIR_B = 6
+
+
+class _ComparisonBadge(QStyledItemDelegate):
+    """Paint only the visible badges, leaving row selection and tooltips to Qt."""
+    def paint(self, painter, option, index):
+        colors = _STATUS_COLORS.get(index.data(Qt.ItemDataRole.UserRole))
+        if not colors or option.rect.width() < 78 or option.widget is None:
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ''
+        opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            font = QFont(option.font)
+            font.setPixelSize(12)
+            font.setWeight(QFont.Weight.Medium)
+            painter.setFont(font)
+            badge = option.rect.adjusted(0, 0, 0, 0)
+            badge.setWidth(min(option.rect.width() - 8, painter.fontMetrics().horizontalAdvance(text) + 18))
+            badge.setHeight(min(24, option.rect.height() - 4))
+            badge.moveCenter(option.rect.center())
+            painter.setBrush(QColor(colors[1]))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge, 6, 6)
+            painter.setPen(QColor(colors[0]))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+        finally:
+            painter.restore()
 
 
 def _parse_extensions(text: str) -> set[str]:
@@ -177,6 +213,32 @@ def _inspect_fill_result(roots, result):
     return dict(relative=relative, target=target, info=info, regular=regular,
                 source_current=source_current,
                 target_current=bool(regular and _same_snapshot(result.get('target_snapshot'), info)))
+
+
+class _FillPrepareThread(QThread):
+    def __init__(self, roots, rows, side, indexes=None):
+        super().__init__()
+        self.roots, self.rows, self.side = roots, rows, side
+        self.indexes = indexes
+        self.cancelled = threading.Event()
+        self.plan = None
+        self.message = ''
+
+    def cancel(self):
+        self.cancelled.set()
+
+    def run(self):
+        try:
+            with reserve_paths(read_paths=self.roots, owner='文件夹比较与补齐', operation='准备补齐清单'):
+                if self.indexes is None:
+                    self.plan = build_fill_plan(*self.roots, self.rows, cancelled=self.cancelled.is_set)
+                else:
+                    records = build_diff_fill_records(self.rows, *self.roots, self.side,
+                        indexes=self.indexes, cancelled=self.cancelled.is_set)
+                    if not self.cancelled.is_set():
+                        self.plan = summarize_fill_plan(self.roots[1], records)
+        except Exception as error:
+            self.message = str(error)
 
 
 class _FillResultCheckThread(QThread):
@@ -337,7 +399,7 @@ class DiffCompareThread(QThread):
     MAX_CLASSIFY = 100000
 
     def __init__(self, files_a, files_b, dir_a, dir_b, skip_hash=False,
-                 incomplete_sides=None, scan_failures=None, file_snapshots=None):
+                 incomplete_sides=None, scan_failures=None, file_snapshots=None, size_filtered=False):
         super().__init__()
         self.files_a = files_a
         self.files_b = files_b
@@ -355,6 +417,7 @@ class DiffCompareThread(QThread):
         self.failure_message = ""
         self._cancel_event = threading.Event()
         self.file_snapshots = dict(file_snapshots or {})
+        self.size_filtered = size_filtered
 
     @property
     def cancelled(self):
@@ -419,6 +482,13 @@ class DiffCompareThread(QThread):
                     else:
                         state = STATUS_ONLY_IN_A if pa else STATUS_ONLY_IN_B
                         reason = ""
+                        if self.size_filtered:
+                            other_root = self.dir_b if pa else self.dir_a
+                            availability, detail = target_classification(other_root, rel)
+                            if availability != MISSING:
+                                state = STATUS_UNVERIFIED
+                                reason = (f"{absent_side} 侧同一位置未能确认缺失，可能超出大小范围或在扫描后发生变化。"
+                                          + detail)
                     entries.append(self._entry(rel, pa, sa, pb, sb, state, reason))
                 if self.classified_count % 1000 == 0:
                     self.progress.emit(int(self.classified_count / max(1, self.total_paths) * 40), 100)
@@ -516,6 +586,7 @@ class DiffWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("FileFlow · 文件夹比较与补齐")
+        track(self, '比较与补齐')
         self.setMinimumSize(900, 700)
         self.resize(1180, 860)
 
@@ -529,6 +600,7 @@ class DiffWindow(QMainWindow):
         self.delete_thread = None
         self.move_thread = None
         self.fill_thread = None
+        self.fill_prepare_thread = None
         self.fill_check_thread = None
         self._scan_busy = False
         self._results_valid = False
@@ -567,34 +639,44 @@ class DiffWindow(QMainWindow):
         cw = QWidget()
         self.setCentralWidget(cw)
         ml = QVBoxLayout(cw)
-        ml.setSpacing(8)
-        ml.setContentsMargins(16, 12, 16, 12)
+        ml.setSpacing(10)
+        ml.setContentsMargins(22, 18, 22, 14)
 
         def panel():
-            frame = QFrame()
-            frame.setObjectName('diffCard')
-            frame.setStyleSheet('QFrame#diffCard { background:#FFFFFF; border:1px solid #E3E9ED; border-radius:10px; }')
-            layout = QVBoxLayout(frame)
-            layout.setContentsMargins(12, 10, 12, 10)
+            frame, layout = card('')
+            layout.setContentsMargins(16, 12, 16, 12)
             layout.setSpacing(8)
             return frame, layout
 
         def label(text, muted=False):
             item = QLabel(text)
-            item.setStyleSheet('color:#71818E;font-size:11px;' if muted else 'color:#172B3A;font-weight:600;')
+            item.setObjectName('muted' if muted else 'sectionTitle')
             return item
 
-        heading = QHBoxLayout()
-        heading.addWidget(make_header('文件整理', '文件夹比较与补齐',
-            '先比较两边的文件，再补齐缺少的文件。保留原文件夹结构，已有内容不覆盖。'), 1)
-        ml.addLayout(heading)
+        ml.addWidget(make_header('文件整理', '比较与补齐',
+            '比较两个文件夹，按原有目录结构补齐缺少的文件。已有内容会保留。'))
 
+        setup, setup_layout = panel()
         directories = QHBoxLayout()
-        directories.setSpacing(10)
-        for side, accent in (('a', '#147D70'), ('b', '#496CAD')):
-            frame, layout = panel()
+        directories.setSpacing(16)
+        for side in ('a', 'b'):
+            accent, background = _SIDE_COLORS[side.upper()]
+            if side == 'b':
+                divider = QFrame()
+                divider.setFixedWidth(1)
+                divider.setStyleSheet('background:#E1E9F0;')
+                directories.addWidget(divider)
+            layout = QVBoxLayout()
+            layout.setSpacing(7)
             title = QHBoxLayout()
-            title.addWidget(label('文件夹 ' + side.upper()))
+            title.setSpacing(8)
+            mark = QLabel(side.upper())
+            mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            mark.setFixedSize(24, 24)
+            mark.setStyleSheet(f'background:{background}; color:{accent}; font-size:14px; '
+                               'font-weight:700; border-radius:7px;')
+            title.addWidget(mark)
+            title.addWidget(label('文件夹'))
             title.addStretch()
             count = label('', True)
             setattr(self, 'dir_' + side + '_label', count)
@@ -603,50 +685,64 @@ class DiffWindow(QMainWindow):
             row = QHBoxLayout()
             edit = DirectoryLineEdit()
             edit.setPlaceholderText('拖入文件夹或输入文件夹位置…')
+            edit.setAccessibleName('文件夹 ' + side.upper())
+            edit.setStyleSheet('QLineEdit:focus { border-color:' + accent + '; }')
             edit.setProperty('directoryDropLabel', '文件夹 ' + side.upper())
             edit.directory_dropped.connect(lambda path, s=side.upper(): self._drop_directory(s, path))
             edit.drop_rejected.connect(lambda text: self.status_bar.showMessage(text))
             setattr(self, 'dir_' + side + '_edit', edit)
             row.addWidget(edit, 1)
             button = QPushButton('选择')
-            button.setIcon(icon('folder'))
+            button.setIcon(icon('folder', accent, 16))
+            button.setAccessibleName('选择文件夹 ' + side.upper())
             button.setMinimumWidth(78)
             setattr(self, 'browse_' + side + '_btn', button)
             row.addWidget(button)
             layout.addLayout(row)
-            directories.addWidget(frame, 1)
-        ml.addLayout(directories)
+            directories.addLayout(layout, 1)
+        setup_layout.addLayout(directories)
 
         scan_row = QHBoxLayout()
-        self.advanced_btn = QPushButton('更多比较条件')
+        scan_row.setSpacing(10)
+        self.advanced_btn = QPushButton('比较条件')
         self.advanced_btn.setCheckable(True)
-        self.advanced_btn.setIcon(icon('chevron'))
+        self.advanced_btn.setIcon(icon('sliders', '#586D82', 16))
         scan_row.addWidget(self.advanced_btn)
-        scan_hint = label('默认比较全部文件', True)
-        scan_hint.setToolTip('包括名称以点开头的文件夹。系统卷、回收站、特殊文件，以及指向其他位置的文件链接或文件夹联接不参与扫描；普通 .lnk 快捷方式文件不在排除范围内。')
-        scan_row.addWidget(scan_hint, 1)
+        self.scope_label = label('默认比较全部普通文件，系统文件夹和链接除外。', True)
+        self.scope_label.setToolTip('比较所有普通文件，包括名称以点开头的文件夹。系统卷、回收站、特殊文件，以及指向其他位置的文件链接或文件夹联接不会参与扫描。普通 .lnk 快捷方式文件仍会参与。')
+        self.scope_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.scope_label.setWordWrap(True)
+        scan_row.addWidget(self.scope_label, 1)
         self.scan_btn = QPushButton('开始比较')
         self.scan_btn.setIcon(icon('diff', '#FFFFFF'))
         self.scan_btn.setProperty('role', 'primary')
         self.scan_btn.setMinimumWidth(132)
         scan_row.addWidget(self.scan_btn)
-        ml.addLayout(scan_row)
-        self.advanced_panel, advanced = panel()
+        setup_layout.addLayout(scan_row)
+        self.advanced_panel = QWidget()
+        advanced = QVBoxLayout(self.advanced_panel)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(6)
         self.advanced_panel.hide()
-        self.advanced_btn.toggled.connect(self.advanced_panel.setVisible)
         sizes = QHBoxLayout()
+        sizes.setSpacing(6)
         for key, title, placeholder, unit in (('min', '最小大小', '0', 'MB'), ('max', '最大大小', '不限', 'GB')):
-            sizes.addWidget(label(title, True))
+            caption = label(title, True)
+            caption.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            sizes.addWidget(caption)
             value = QLineEdit()
             value.setPlaceholderText(placeholder)
-            value.setMaximumWidth(100)
+            value.setAccessibleName(title)
             setattr(self, key + '_spin', value)
-            sizes.addWidget(value)
+            sizes.addWidget(value, 1)
             units = QComboBox()
             units.addItems(SIZE_UNITS)
             units.setCurrentText(unit)
+            units.setAccessibleName(title + '单位')
+            units.setFixedWidth(82)
             setattr(self, key + '_unit', units)
             sizes.addWidget(units)
+            sizes.addSpacing(8)
         self.skip_hash_cb = QCheckBox('快速比较，不检查内容')
         self.skip_hash_cb.setToolTip('只比较文件在文件夹中的位置和大小。即使这两项相同，也不能确认文件内容相同。')
         sizes.addWidget(self.skip_hash_cb)
@@ -661,47 +757,60 @@ class DiffWindow(QMainWindow):
         self.ext_exclude_edit.setPlaceholderText('默认不排除，如 tmp,db')
         extensions.addWidget(self.ext_exclude_edit, 1)
         advanced.addLayout(extensions)
-        ml.addWidget(self.advanced_panel)
-
-        progress = QHBoxLayout()
+        setup_layout.addWidget(self.advanced_panel)
+        ml.addWidget(setup)
         self.status_label = QLabel('')
-        self.status_label.setStyleSheet('color:#147D70;font-size:11px;')
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setStyleSheet('color:#087667;font-size:12px;')
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.hide()
-        progress.addWidget(self.status_label, 1)
+        scan_row.addWidget(self.status_label, 1)
         self.progress_bar = QProgressBar()
         self.progress_bar.setMaximumWidth(260)
         self.progress_bar.hide()
-        progress.addWidget(self.progress_bar, 1)
+        scan_row.addWidget(self.progress_bar, 1)
         self.cancel_btn = QPushButton('取消任务')
+        self.cancel_btn.setProperty('role', 'danger')
         self.cancel_btn.hide()
-        progress.addWidget(self.cancel_btn)
-        ml.addLayout(progress)
-        self.scope_label = label('将比较全部文件；系统文件夹和链接除外。', True)
-        self.scope_label.setToolTip('比较所有普通文件，包括名称以点开头的文件夹。系统卷、回收站、特殊文件，以及指向其他位置的文件链接或文件夹联接不会参与扫描；普通 .lnk 快捷方式文件仍会参与。')
-        self.scope_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.scope_label.setMaximumHeight(18)
-        ml.addWidget(self.scope_label)
+        scan_row.addWidget(self.cancel_btn)
 
         results, layout = panel()
+        layout.setSpacing(7)
         summary = QHBoxLayout()
-        summary.addWidget(label('比较结果'))
+        summary.setSpacing(9)
+        summary.addWidget(label('差异清单'))
         self.summary_label = label('尚未比较', True)
         self.summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.summary_label.setWordWrap(True)
         summary.addWidget(self.summary_label, 1)
-        for text, key in [('全部', '全部'), (_STATUS_TEXT[STATUS_ONLY_IN_A], STATUS_ONLY_IN_A),
-                          (_STATUS_TEXT[STATUS_ONLY_IN_B], STATUS_ONLY_IN_B),
-                          (_STATUS_TEXT[STATUS_CONTENT_DIFF], STATUS_CONTENT_DIFF),
-                          (_STATUS_TEXT[STATUS_UNVERIFIED], STATUS_UNVERIFIED)]:
+        tabs = QFrame()
+        tabs.setObjectName('comparisonFilters')
+        tabs.setStyleSheet('QFrame#comparisonFilters {background:#F0F4F8; border-radius:8px;}')
+        segments = QHBoxLayout(tabs)
+        segments.setContentsMargins(3, 3, 3, 3)
+        segments.setSpacing(2)
+        for key in _FILTER_KEYS:
+            text = _STATUS_TEXT.get(key, '全部')
             button = QPushButton(text)
             button.setCheckable(True)
             button.setChecked(key == '全部')
             button.setEnabled(False)
+            color = _STATUS_COLORS.get(key, ('#087667',))[0]
+            button.setStyleSheet(
+                'QPushButton { background:transparent; color:#53697E; border:1px solid transparent; '
+                'padding:3px 9px; min-height:18px; font-size:12px; border-radius:6px; }'
+                'QPushButton:hover { background:#F9FBFD; }'
+                'QPushButton:disabled { color:#8293A4; }'
+                'QPushButton:checked { background:white; border-color:#D9E4EC; font-weight:600; '
+                f'color:{color}; }}'
+                'QPushButton:focus { border-color:#60A79F; }')
             button.setToolTip(_STATUS_HINT.get(key, '查看本次比较范围内的全部结果。'))
             setattr(self, f'filter_{key.lower()}_btn', button)
-            summary.addWidget(button)
+            segments.addWidget(button)
+        summary.addWidget(tabs)
         layout.addLayout(summary)
         filters = QHBoxLayout()
+        filters.setSpacing(9)
         self.folder_combo = QComboBox()
         self.folder_combo.setMinimumWidth(140)
         self.folder_combo.setMaximumWidth(220)
@@ -711,6 +820,8 @@ class DiffWindow(QMainWindow):
         filters.addWidget(self.folder_combo)
         self.name_filter_edit = QLineEdit()
         self.name_filter_edit.setPlaceholderText('搜索文件名或所在文件夹…')
+        self.name_filter_edit.addAction(icon('search', '#668096', 16), QLineEdit.ActionPosition.LeadingPosition)
+        self.name_filter_edit.setClearButtonEnabled(True)
         self.name_filter_edit.textChanged.connect(self._apply_filters)
         filters.addWidget(self.name_filter_edit, 1)
         self.type_filter_combo = QComboBox()
@@ -722,28 +833,49 @@ class DiffWindow(QMainWindow):
         filters.addWidget(self.selected_only_cb)
         layout.addLayout(filters)
         selection = QHBoxLayout()
-        for key, text in [('select_all', '勾选当前列表'), ('deselect_all', '取消全部勾选'),
-                          ('select_a', '勾选列表中的 A 文件'), ('select_b', '勾选列表中的 B 文件')]:
+        selection.setSpacing(3)
+        for key, text in [('select_only', '仅选当前列表'), ('select_all', '追加勾选'),
+                          ('deselect_all', '取消全部勾选'), ('select_a', '只选列表 A 侧'), ('select_b', '只选列表 B 侧')]:
+            if key == 'select_a':
+                rule = QFrame()
+                rule.setFixedSize(1, 15)
+                rule.setStyleSheet('background:#D5E0E9;')
+                selection.addWidget(rule)
             button = QPushButton(text)
+            color = {'select_a': _SIDE_COLORS['A'][0], 'select_b': _SIDE_COLORS['B'][0]}.get(key, '#415C73')
+            button.setStyleSheet(
+                'QPushButton { padding:3px 7px; min-height:18px; border:1px solid transparent; '
+                f'background:transparent; font-size:12px; color:{color}; }}'
+                'QPushButton:hover {background:#EEF4F8;} QPushButton:disabled {color:#8C9BAC;}'
+                'QPushButton:focus {border-color:#60A79F;}')
             button.setEnabled(False)
             setattr(self, key + '_btn', button)
             selection.addWidget(button)
-        self.select_all_btn.setToolTip('勾选当前列表中显示的文件，不改变筛选隐藏文件的勾选状态；无法确认的文件不参与批量勾选。')
+        self.select_only_btn.setToolTip('取消之前的勾选，仅勾选当前显示的可处理文件。无法确认的文件不会自动勾选。')
+        self.select_all_btn.setToolTip('追加勾选当前显示的文件，保留筛选隐藏文件的勾选。无法确认的文件不会自动勾选。')
         self.deselect_all_btn.setToolTip('取消全部文件的勾选，包含被当前筛选隐藏的文件。')
         self.select_a_btn.setToolTip('对当前列表中显示的文件，只勾选 A 一边；不改变筛选隐藏文件的勾选状态。')
         self.select_b_btn.setToolTip('对当前列表中显示的文件，只勾选 B 一边；不改变筛选隐藏文件的勾选状态。')
-        self.selection_label = label('勾选后选择补齐、移动或删除，执行前会再次确认', True)
+        self.selection_label = label('勾选后仅补齐已选文件', True)
+        self.selection_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.selection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         selection.addWidget(self.selection_label, 1)
         layout.addLayout(selection)
         self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(['处理', '文件名', '在文件夹中的位置', '大小', '比较结果', '文件夹 A 中的位置', '文件夹 B 中的位置'])
+        self.table.setHorizontalHeaderLabels(['勾选', '文件名', '相对路径', '大小', '比较结果', 'A 中的位置', 'B 中的位置'])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         style_table(self.table)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        for column, width in [(COL_CHECK, 40), (COL_NAME, 160), (COL_SIZE, 78), (COL_STATUS, 80),
-                              (COL_DIR_A, 160), (COL_DIR_B, 160)]:
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.table.setItemDelegateForColumn(COL_STATUS, _ComparisonBadge(self.table))
+        attach_photo_previews(self.table, COL_NAME, lambda row: self.diff_entries[
+            self.table.item(row, COL_NAME).data(Qt.ItemDataRole.UserRole)],
+            side_columns=(COL_DIR_A, COL_DIR_B))
+        # Only the relative path absorbs extra width. Stretching the last column
+        # as well can create a horizontal scrollbar when the last pixel rounds up.
+        self.table.horizontalHeader().setStretchLastSection(False)
+        for column, width in [(COL_CHECK, 52), (COL_NAME, 148), (COL_SIZE, 94), (COL_STATUS, 92),
+                              (COL_DIR_A, 142), (COL_DIR_B, 142)]:
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(COL_CHECK, QHeaderView.ResizeMode.Fixed)
         self.table.horizontalHeader().setSectionResizeMode(COL_PATH, QHeaderView.ResizeMode.Stretch)
@@ -753,37 +885,51 @@ class DiffWindow(QMainWindow):
         self.table.doubleClicked.connect(self._on_double_click)
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table, 1)
-        attach_empty_state(self.table, '先比较，再补齐', '选择文件夹 A 和 B，比较后查看两边缺少或不同的文件。', 'diff')
+        self.table_empty_state = attach_empty_state(self.table, '等待比较', '选择文件夹 A 和 B，点击「开始比较」查看差异。', 'diff')
         ml.addWidget(results, 1)
 
         actions, action_layout = panel()
+        action_layout.setSpacing(6)
         fill_row = QHBoxLayout()
+        fill_row.setSpacing(10)
         fill_row.addWidget(label('补齐范围'))
         self.fill_scope_combo = QComboBox()
-        self.fill_scope_combo.addItems(['当前筛选中，只在一边的文件', '已勾选，只在一边的文件'])
+        self.fill_scope_combo.addItems(['全部筛选结果（只在一边的文件）', '仅补齐已勾选文件'])
+        self.fill_scope_combo.setToolTip('勾选后自动改为仅补齐已勾选文件。需要补齐所有匹配项时，可手动切回全部筛选结果。')
         self.fill_scope_combo.currentIndexChanged.connect(self._update_fill_actions)
         fill_row.addWidget(self.fill_scope_combo, 1)
         self.fill_a_to_b_btn = QPushButton('从 A 补到 B')
         self.fill_b_to_a_btn = QPushButton('从 B 补到 A')
         for button, side in [(self.fill_a_to_b_btn, 'A'), (self.fill_b_to_a_btn, 'B')]:
-            button.setProperty('role', 'primary')
+            style_fill_button(button, side)
             button.setEnabled(False)
-            button.setMinimumWidth(138)
+            button.setMinimumWidth(158)
             button.clicked.connect(lambda checked=False, s=side: self._start_fill(s))
             fill_row.addWidget(button)
         action_layout.addLayout(fill_row)
         tools = QHBoxLayout()
-        tools.addWidget(label('只复制缺少的文件，原文件不变，已有内容不覆盖', True), 1)
+        tools.setSpacing(3)
+        self.fill_summary = label('只复制缺少的文件，原文件不变，已有内容不覆盖', True)
+        self.fill_summary.setWordWrap(True)
+        self.fill_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        tools.addWidget(self.fill_summary, 1)
+        self.fill_open_btn = QPushButton('打开保存位置')
+        self.fill_open_btn.clicked.connect(lambda: open_destination(self, self._last_fill_roots[1]))
+        self.fill_open_btn.hide()
         self.fill_results_btn = QPushButton('补齐结果')
         self.fill_results_btn.clicked.connect(self._show_fill_results)
         self.fill_retry_btn = QPushButton('重试失败')
         self.fill_retry_btn.clicked.connect(self._retry_fill_failed)
         self.fill_history_btn = QPushButton('查看历史')
         self.fill_history_btn.clicked.connect(lambda: self.history_requested.emit(self._fill_history_id))
-        for button in [self.fill_results_btn, self.fill_retry_btn, self.fill_history_btn]:
-            button.setEnabled(False)
+        for button in [self.fill_open_btn, self.fill_results_btn, self.fill_retry_btn, self.fill_history_btn]:
+            button.setProperty('role', 'ghost')
+            button.setStyleSheet('padding: 3px 8px; min-height:18px; font-size:12px;')
+            if button != self.fill_open_btn:
+                button.setEnabled(False)
             tools.addWidget(button)
         self.cleanup_btn = QPushButton('移动 / 删除…')
+        self.cleanup_btn.setStyleSheet('padding: 3px 9px; min-height:18px; font-size:12px;')
         self.cleanup_btn.setCheckable(True)
         tools.addWidget(self.cleanup_btn)
         action_layout.addLayout(tools)
@@ -818,7 +964,6 @@ class DiffWindow(QMainWindow):
         cleanup.addLayout(move)
         self.cleanup_panel.hide()
         # Keep the result table usable at the embedded workspace's height.
-        self.advanced_btn.toggled.disconnect(self.advanced_panel.setVisible)
         self.advanced_btn.toggled.connect(lambda opened: self.cleanup_btn.setChecked(False) if opened else None)
         self.cleanup_btn.toggled.connect(lambda opened: self.advanced_btn.setChecked(False) if opened else None)
         self.advanced_btn.toggled.connect(self.advanced_panel.setVisible)
@@ -830,14 +975,14 @@ class DiffWindow(QMainWindow):
         self.status_bar.showMessage('选择文件夹 A 和 B，比较后可选择从 A 补到 B，或从 B 补到 A。')
 
     def _is_busy(self):
-        return bool(self._operation_busy or self._scan_busy or any(
+        return bool(self._operation_busy or self._scan_busy or self.fill_prepare_thread is not None or any(
             thread is not None and thread.isRunning() for thread in
             (self.scan_thread, self.compare_thread, self.delete_thread,
              self.move_thread, self.fill_thread, self.fill_check_thread)))
 
     def _scan_signature(self):
-        return (os.path.normcase(os.path.abspath(self.dir_a_edit.text().strip() or '.')),
-                os.path.normcase(os.path.abspath(self.dir_b_edit.text().strip() or '.')),
+        return (os.path.abspath(self.dir_a_edit.text().strip() or '.'),
+                os.path.abspath(self.dir_b_edit.text().strip() or '.'),
                 self.min_spin.text(), self.min_unit.currentText(), self.max_spin.text(),
                 self.max_unit.currentText(), self.ext_include_edit.text(),
                 self.ext_exclude_edit.text(), self.skip_hash_cb.isChecked())
@@ -845,6 +990,7 @@ class DiffWindow(QMainWindow):
     def _invalidate_comparison(self, *_):
         if self._suspend_invalidation:
             return
+        had_results = self._results_valid or bool(self.diff_entries)
         self._results_valid = False
         self._comparison_signature = None
         self.diff_entries = []
@@ -863,8 +1009,16 @@ class DiffWindow(QMainWindow):
         self._set_action_enabled(False)
         for key in _FILTER_KEYS:
             getattr(self, f'filter_{key.lower()}_btn').setEnabled(False)
-        self.summary_label.setText('文件夹或比较条件已更改，请重新比较。')
-        self.scope_label.setText('之前的结果和勾选已清空，请重新比较后再补齐。')
+        self._set_filter_counts()
+        self.summary_label.setText('条件已更改，请重新比较' if had_results else '尚未比较')
+        self.summary_label.setStyleSheet('')
+        self.summary_label.setToolTip('')
+        mode = '快速比较，未检查内容' if self.skip_hash_cb.isChecked() else '比较文件位置、大小和内容'
+        if had_results:
+            mode += ' · 旧结果和勾选已清空'
+        self.scope_label.setText(mode)
+        self.scope_label.setToolTip('系统卷、回收站、特殊文件、文件链接和文件夹联接不参与扫描。')
+        self._empty_result('等待比较', '选择文件夹 A 和 B，点击「开始比较」查看差异。')
         self._update_selection_label()
 
     def _drop_directory(self, side, path):
@@ -909,7 +1063,7 @@ class DiffWindow(QMainWindow):
             count = len(self._fill_candidate_indexes(side))
             button.setEnabled(ready and count > 0)
             target = 'B' if side == 'A' else 'A'
-            button.setText(f'从 {side} 补到 {target}' + (f' ({count})' if count else ''))
+            button.setText(f'从 {side} 补到 {target} ({count:,})')
             button.setToolTip(f'从 {side} 复制到 {target}：当前范围有 {count:,} 个可补齐文件。'
                               '执行前会再次检查保存位置；已有内容不覆盖，两边不同或无法确认的文件不参与补齐。')
         self.fill_scope_combo.setEnabled(not self._is_busy())
@@ -929,40 +1083,60 @@ class DiffWindow(QMainWindow):
             QMessageBox.information(self, '没有需要补齐的文件', '当前范围没有只在这一边的文件。两边不同或无法确认的文件不会自动覆盖。')
             return
         roots = ((self.dir_a, self.dir_b) if source_side == 'A' else (self.dir_b, self.dir_a))
-        try:
-            records = build_diff_fill_records(self.diff_entries, *roots, source_side, indexes=indexes)
-        except (OSError, FillSafetyError) as error:
-            QMessageBox.warning(self, '文件情况已更改', str(error) + '\n请重新比较后再补齐。')
-            return
         visible = {self.table.item(row, COL_NAME).data(Qt.ItemDataRole.UserRole)
                    for row in self._iter_visible_rows() if self.table.item(row, COL_NAME)}
         hidden = sum(index not in visible for index in indexes)
-        scope = self.fill_scope_combo.currentText()
-        scope += f'；共 {len(records):,} 个文件，其中 {hidden:,} 个当前未显示在列表中。'
-        scope += ('将处理全部已勾选文件，包括被筛选隐藏的文件。' if self.fill_scope_combo.currentIndex() == 1
-                  else '将处理符合当前筛选条件的全部结果，包括超过列表显示数量的文件，无需先勾选。')
-        scope += '只处理本次已完成比较、且只在一边的文件。保存位置已有内容时会跳过，两边不同或无法确认的文件不参与补齐。'
+        if self.fill_scope_combo.currentIndex() == 1:
+            scope = f'仅补齐已勾选文件，共 {len(indexes):,} 个。'
+            if hidden:
+                scope += f'其中 {hidden:,} 个未显示在当前列表中，仍会一并处理。'
+        else:
+            scope = f'全部符合当前筛选条件的文件，共 {len(indexes):,} 个，无需勾选。'
+            if hidden:
+                scope += f'其中 {hidden:,} 个超过列表显示上限，仍会一并处理。'
+        scope += '只复制已完成比较且只在来源一边的文件。两边不同、无法确认或保存位置已有内容的文件均会跳过。'
         if self._scan_scope.get('incomplete_sides') or self._compare_scope.get('limited') or self._compare_scope.get('cancelled'):
             scope += '本次比较尚未全部完成，只会处理已确认的这些文件，不代表整个文件夹都已补齐。'
-        self._begin_fill(records, roots, source_side=source_side, scope_description=scope,
-                         hidden_selected=hidden)
+        self._begin_fill(self.diff_entries, roots, source_side=source_side, scope_description=scope,
+                         hidden_selected=hidden, indexes=indexes)
 
     def _begin_fill(self, records, roots, source_side='A', parent_id=None,
-                    scope_description='只重试上次失败的文件。请再次核对从哪里复制、保存到哪里，已有内容不会覆盖。', hidden_selected=0):
+                    scope_description='只重试上次失败的文件。请再次核对从哪里复制、保存到哪里，已有内容不会覆盖。', hidden_selected=0, indexes=None):
         if not records or self._is_busy() or getattr(self, '_closing', False):
             return
-        try:
-            plan = build_fill_plan(*roots, records)
-        except (OSError, FillSafetyError) as error:
-            QMessageBox.warning(self, '无法补齐', str(error))
+        worker = _FillPrepareThread(tuple(roots), records, source_side, indexes)
+        self.fill_prepare_thread = worker
+        self._fill_review_context = (self._scan_signature(), parent_id, scope_description, hidden_selected)
+        self._set_del_ui(True)
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText('正在检查来源、保存位置和可用空间…')
+        worker.finished.connect(self._on_fill_prepared)
+        worker.start()
+
+    def _on_fill_prepared(self):
+        worker = self.fill_prepare_thread
+        if worker is None or worker is not self.sender():
             return
+        self.fill_prepare_thread = None
+        signature, parent_id, scope_description, hidden_selected = self._fill_review_context
+        if getattr(self, '_closing', False):
+            return
+        self.progress_bar.setRange(0, 100)
+        self._set_del_ui(False)
+        if worker.cancelled.is_set():
+            self.status_bar.showMessage('已取消补齐前检查。')
+            return
+        if worker.message or worker.plan is None:
+            QMessageBox.warning(self, '无法补齐', worker.message or '未能完成检查，请重试。')
+            return
+        if signature != self._scan_signature():
+            QMessageBox.warning(self, '补齐条件已更改', '请重新比较后再补齐。')
+            return
+        plan, roots, source_side = worker.plan, worker.roots, worker.side
+        records = plan['files']
         plan.update(source_label=source_side, target_label='B' if source_side == 'A' else 'A',
                     hidden_selected=hidden_selected, scope_description=scope_description)
         dialog = FillPlanDialog(plan, self)
-        scope_note = QLabel('处理范围：' + scope_description)
-        scope_note.setWordWrap(True)
-        scope_note.setStyleSheet('color:#526579;')
-        dialog.layout().insertWidget(1, scope_note)
         reviewed_signature = self._scan_signature()
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -973,6 +1147,8 @@ class DiffWindow(QMainWindow):
             QMessageBox.warning(self, '补齐条件已更改', '确认期间文件夹或比较条件发生更改，请重新比较后再确认。')
             return
         self._last_fill_roots = tuple(roots)
+        self.fill_summary.setText('正在补齐文件…')
+        self.fill_open_btn.hide()
         self._last_fill_side = source_side
         self._fill_parent_id = parent_id
         self._fill_applied = set()
@@ -1108,16 +1284,25 @@ class DiffWindow(QMainWindow):
         self._rebuild_folder_filter()
         self._apply_filters()
         self._update_summary()
-        text = '补齐 · ' + summarize_results(records, cancelled)
+        text = '补齐 · ' + completion_text(records, cancelled)
         if check_cancelled:
             text += '；结果检查已取消，请重新比较。'
         elif check_error:
             text += '；未能检查全部结果，请重新比较。'
         if history_error:
             text += '；历史未保存，请查看提示。'
+        self.fill_summary.setText(text)
+        self.fill_summary.setToolTip('\n'.join(message for message in (text, check_error, history_error) if message))
+        color = '#986021' if (cancelled or history_error or check_error or check_cancelled
+                               or any(r.get('status') in ('失败', '未处理', '未能验证') for r in records)) else '#147D70'
+        self.fill_summary.setStyleSheet(f'color: {color}; font-weight: 600; font-size: 12px;')
+        self.fill_history_btn.setText('查看未处理' if any(r.get('status') == '未处理' for r in records) else '查看历史')
+        folder = self._last_fill_roots[1] if self._last_fill_roots else ''
+        self.fill_open_btn.setVisible(bool(folder) and any(r.get('status') == '成功' for r in records))
+        self.fill_open_btn.setToolTip(folder)
+        remember_result('目录补齐', self._fill_history_id, text, folder)
         self.status_label.setText(text)
         self.status_label.setToolTip('\n'.join(message for message in (check_error, history_error) if message))
-        self.status_label.show()
         self.status_bar.showMessage(text)
         self._update_fill_actions()
 
@@ -1125,7 +1310,8 @@ class DiffWindow(QMainWindow):
         if self._last_fill_results and not self._is_busy() and not getattr(self, '_closing', False):
             OperationResultsDialog('补齐结果', self._last_fill_results, self,
                 retry_callback=lambda failed: self._retry_fill_failed(),
-                cancelled=getattr(self, '_last_fill_cancelled', False)).exec()
+                cancelled=getattr(self, '_last_fill_cancelled', False),
+                destination=self._last_fill_roots[1] if self._last_fill_roots else None).exec()
 
     def _retry_fill_failed(self):
         if not self._last_fill_roots or self._is_busy():
@@ -1143,21 +1329,23 @@ class DiffWindow(QMainWindow):
         options, sources = task.get('options') or {}, task.get('source_dirs') or []
         source = options.get('source_dir') or (sources[0] if sources else '')
         target = options.get('target_dir') or task.get('target_dir') or ''
-        failed = [dict(row) for row in records if row.get('status') == '失败']
-        if not failed:
-            QMessageBox.information(self, '没有失败项', '此任务没有可重试的失败文件。')
+        resume = bool(task.get('resume_pending'))
+        wanted = '未处理' if resume else '失败'
+        selected = [dict(row) for row in records if row.get('status') == wanted]
+        if not selected:
+            QMessageBox.information(self, '没有待处理项', f'此任务没有标为「{wanted}」的文件。')
             return
         try:
             roots = validate_roots(source, target)
-            for row in failed:
+            for row in selected:
                 relative = validated_relative(row.get('relative_path', ''))
-                if not row.get('source_snapshot'):
+                if not isinstance(row.get('source_snapshot'), dict) or not row['source_snapshot']:
                     raise FillSafetyError('无法确认历史中的文件是否仍与原来相同，请重新比较后再补齐。')
                 row.update(path=_joined(roots[0], relative), target=_joined(roots[1], relative))
         except (OSError, FillSafetyError) as error:
             QMessageBox.warning(self, '无法重试此历史任务', str(error))
             return
-        side = options.get('source_side') or failed[0].get('source_side', 'A')
+        side = options.get('source_side') or selected[0].get('source_side', 'A')
         side = side if side in ('A', 'B') else 'A'
         a, b = roots if side == 'A' else (roots[1], roots[0])
         self._suspend_invalidation = True
@@ -1168,7 +1356,9 @@ class DiffWindow(QMainWindow):
             self._suspend_invalidation = False
         self._invalidate_comparison()
         self.dir_a, self.dir_b = a, b
-        self._begin_fill(failed, roots, source_side=side,
+        scope = (f'只继续上次未处理的 {len(selected):,} 个文件，已有内容会保留。' if resume
+                 else '只重试上次失败的文件。请再次核对来源和保存位置，已有内容会保留。')
+        self._begin_fill(selected, roots, source_side=side, scope_description=scope,
                          parent_id=task.get('id') or task.get('task_id'))
 
 
@@ -1178,6 +1368,7 @@ class DiffWindow(QMainWindow):
         self.scan_btn.clicked.connect(self._start_compare)
         self.cancel_btn.clicked.connect(self._cancel_operation)
         self.select_all_btn.clicked.connect(lambda: self._set_all_check(True))
+        self.select_only_btn.clicked.connect(lambda: self._set_all_check(True, replace=True))
         self.deselect_all_btn.clicked.connect(lambda: self._set_all_check(False))
         self.select_a_btn.clicked.connect(lambda: self._select_by_dir("A"))
         self.select_b_btn.clicked.connect(lambda: self._select_by_dir("B"))
@@ -1245,6 +1436,7 @@ class DiffWindow(QMainWindow):
         self.dir_a, self.dir_b = da, db
         self._results_valid = False
         self._active_scan_signature = self._scan_signature()
+        self.fill_scope_combo.setCurrentIndex(0)
         self._comparison_signature = self._active_scan_signature
         self._scan_snapshots = {}
         self.scan_results_a = self.scan_results_b = []
@@ -1256,24 +1448,28 @@ class DiffWindow(QMainWindow):
         self.type_filter_combo.setCurrentIndex(0)
         self.selected_only_cb.setChecked(False)
         self.table.setRowCount(0)
-        self.summary_label.setText("⏳  扫描中…")
+        self.summary_label.setText("扫描中…")
+        self.summary_label.setStyleSheet('')
+        self.summary_label.setToolTip('')
+        self._set_filter_counts()
+        self._empty_result('正在比较文件夹', '正在读取两边的文件信息，不会修改文件。')
         self.dir_a_label.setText(""); self.dir_b_label.setText("")
         self.folder_combo.clear(); self.folder_combo.setEnabled(False)
         for k in _FILTER_KEYS:
-            getattr(self, f"filter_{k.lower()}_btn").setEnabled(False)
-        getattr(self, "filter_全部_btn").setChecked(True)
+            button = getattr(self, f"filter_{k.lower()}_btn")
+            button.setChecked(k == '全部')
+            button.setEnabled(False)
         self.current_filter = "全部"
         self._set_action_enabled(False)
         self._set_ui_state(True)
-        self.scan_btn.setText("⏳  扫描中…")
-        self.status_label.setText("⏳  扫描中…")
+        self.status_label.setText("正在扫描文件…")
 
         ext_inc = _parse_extensions(self.ext_include_edit.text())
         ext_exc = _parse_extensions(self.ext_exclude_edit.text())
         self.scan_thread = DiffScanThread(da, db, min_b, max_b, ext_inc, ext_exc,
                                          planned_missing_sides=planned_missing)
         self.scan_thread.progress.connect(lambda m: self.status_label.setText(m))
-        self.scan_thread.count_progress.connect(lambda c, m: self.status_bar.showMessage(f"Scan: {c}/{m}"))
+        self.scan_thread.count_progress.connect(lambda c, m: self.status_bar.showMessage(f"扫描进度  {c} / {m}"))
         self.scan_thread.finished.connect(self._on_scan_finished)
         self.scan_thread.error.connect(lambda m: self.status_bar.showMessage("扫描未完成：" + m))
         self.scan_thread.start()
@@ -1308,6 +1504,8 @@ class DiffWindow(QMainWindow):
             self._set_ui_state(False)
             self.scan_btn.setText("开始比较")
             self.summary_label.setText("已取消扫描，尚未完成比较")
+            self.summary_label.setStyleSheet('color:#925306;')
+            self._empty_result('已取消扫描', '本次比较尚未完成，请重新开始。')
             self.status_label.setText(f"已取消 · 已扫描 A {len(fa):,} / B {len(fb):,}；请重新开始比较")
             self._update_scope_label()
             return
@@ -1315,17 +1513,23 @@ class DiffWindow(QMainWindow):
             self._set_ui_state(False)
             self.scan_btn.setText('开始比较')
             self.summary_label.setText('扫描未完成，请处理提示后重试')
+            self.summary_label.setToolTip(self._scan_scope['failure_message'])
+            self.summary_label.setStyleSheet('color:#B04038;')
+            self._empty_result('扫描未完成', '请检查两个文件夹是否都可以访问。将鼠标移到「扫描未完成」提示上查看原因。')
+            self.table.viewport().setToolTip(self._scan_scope['failure_message'])
             self.status_label.setText(self._scan_scope['failure_message'])
             self.status_label.setToolTip(self._scan_scope['failure_message'])
             self._update_scope_label()
             return
         self.status_label.setText("正在比较文件…")
+        self.summary_label.setText('比较中…')
         self.compare_thread = DiffCompareThread(
             fa, fb, self.dir_a, self.dir_b,
             skip_hash=self.skip_hash_cb.isChecked(),
             incomplete_sides=self._scan_scope["incomplete_sides"],
             scan_failures=self._scan_scope["failures"],
-            file_snapshots=self._scan_snapshots)
+            file_snapshots=self._scan_snapshots,
+            size_filtered=bool(thread and (thread.min_bytes > 0 or thread.max_bytes < 2**63)))
         self.compare_thread.progress.connect(self._on_compare_progress)
         self.compare_thread.status.connect(lambda m: self.status_label.setText(m))
         self.compare_thread.finished.connect(self._on_compare_finished)
@@ -1373,10 +1577,6 @@ class DiffWindow(QMainWindow):
         self._update_selection_label()
         self._update_summary()
         self._update_scope_label()
-        try:
-            save_hash_cache()
-        except Exception:
-            pass
 
     def _rebuild_folder_filter(self):
         current = self.folder_combo.currentData()
@@ -1424,7 +1624,7 @@ class DiffWindow(QMainWindow):
         failure = self._compare_scope.get("failure_message") or self._scan_scope.get("failure_message")
         if failure:
             parts.append("任务异常：" + failure)
-        parts.append(f"当前筛选匹配 {getattr(self, '_matching_count', 0):,} 个，显示 {self.table.rowCount():,} 个。列表最多显示 {self.MAX_DISPLAY:,} 个；筛选和补齐范围仍会使用全部匹配结果")
+        parts.append(f"当前筛选匹配 {getattr(self, '_matching_count', 0):,} 个，显示 {self.table.rowCount():,} 个。列表最多显示 {self.MAX_DISPLAY:,} 个。仅在选择「全部筛选结果」时，补齐才会使用所有匹配项。")
         short = ['快速比较，未检查内容' if self._compare_scope.get('quick', self.skip_hash_cb.isChecked()) else '比较文件位置、大小和内容']
         if self._scan_scope.get('limited_sides') or self._compare_scope.get('limited'):
             short.append('数量达到上限，结果不完整')
@@ -1435,6 +1635,21 @@ class DiffWindow(QMainWindow):
         short.append(f"当前筛选 {getattr(self, '_matching_count', 0):,} 个，显示 {self.table.rowCount():,} 个")
         self.scope_label.setText(' · '.join(short))
         self.scope_label.setToolTip('\n'.join(parts))
+
+    def _set_filter_counts(self, counts=None):
+        for key in _FILTER_KEYS:
+            button = getattr(self, f'filter_{key.lower()}_btn')
+            title = _STATUS_TEXT.get(key, '全部')
+            if counts is not None:
+                total = counts[key] if key in counts else sum(counts.values())
+                title += f'  {total:,}'
+            button.setText(title)
+
+    def _empty_result(self, title, hint):
+        self.table.setProperty('emptyStateTitle', title)
+        self.table.setProperty('emptyStateHint', hint)
+        self.table.viewport().setToolTip('')
+        self.table_empty_state.refresh()
 
     def _update_summary(self):
         entries = [entry for entry in self.diff_entries if entry["path_a"] or entry["path_b"]]
@@ -1450,7 +1665,7 @@ class DiffWindow(QMainWindow):
             state = "比较完成"
         if not entries:
             if partial:
-                text = state + " · 当前结果中未发现差异，不能确认全部一致"
+                text = state + " · 不能确认全部一致"
             elif not self.scan_results_a and not self.scan_results_b:
                 text = "没有符合当前条件的文件"
             elif self._compare_scope.get("quick"):
@@ -1459,8 +1674,19 @@ class DiffWindow(QMainWindow):
                 text = "本次比较的文件位置、大小和内容均未发现差异"
         else:
             text = state + " · " + " / ".join(f"{_STATUS_TEXT[key]} {counts[key]:,}" for key in _FILTER_KEYS[1:])
-        self.summary_label.setText(text)
+        self._set_filter_counts(counts)
+        self.summary_label.setText(state if entries else text)
+        self.summary_label.setStyleSheet('color:#925306;' if partial else '')
         self.summary_label.setToolTip(text)
+        if not entries:
+            if partial:
+                self._empty_result('本次比较未完成', '已检查的文件中未发现差异。请重新比较以确认全部文件。')
+            elif not self.scan_results_a and not self.scan_results_b:
+                self._empty_result('没有可比较的文件', '检查两个文件夹是否为空，或调整比较条件后重试。')
+            elif self._compare_scope.get('quick'):
+                self._empty_result('文件位置和大小相同', '如需确认内容是否一致，请取消勾选「快速比较」后重新比较。')
+            else:
+                self._empty_result('未发现差异', '当前比较范围内没有需要补齐的文件。')
         self.status_label.setText(text)
 
     def _populate_table(self, entries):
@@ -1476,19 +1702,23 @@ class DiffWindow(QMainWindow):
                 flags = Qt.ItemFlag.NoItemFlags
             ci.setFlags(flags)
             ci.setCheckState(Qt.CheckState.Checked if sides else Qt.CheckState.Unchecked)
-            ci.setToolTip("勾选后可移动或删除。补齐只使用勾选清单时，请将补齐范围改为“已勾选，只在一边的文件”。执行前会再次确认。" +
+            ci.setToolTip("勾选后，补齐范围会切换至已勾选的文件。也可以移动或删除勾选的文件，执行前会再次确认。" +
                           (" 无法确认的文件不会批量勾选，请先查看原因。" if entry["status"] == STATUS_UNVERIFIED else ""))
             self.table.setItem(row, COL_CHECK, ci)
             name = QTableWidgetItem(entry["filename"])
             name.setData(Qt.ItemDataRole.UserRole, idx)
+            name.setToolTip(entry['filename'])
             self.table.setItem(row, COL_NAME, name)
-            self.table.setItem(row, COL_PATH, QTableWidgetItem(entry["rel_path"]))
+            relative = QTableWidgetItem(entry['rel_path'])
+            relative.setToolTip(entry['rel_path'])
+            self.table.setItem(row, COL_PATH, relative)
             size_text = ("未知" if entry.get("scan_failure") and not entry["size_a"] and not entry["size_b"]
                          else format_size(entry["size_a"] or entry["size_b"]))
             size = QTableWidgetItem(size_text)
             size.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row, COL_SIZE, size)
             status = QTableWidgetItem(_STATUS_TEXT.get(entry["status"], entry["status"]))
+            status.setData(Qt.ItemDataRole.UserRole, entry['status'])
             status.setToolTip(entry.get("reason") or _STATUS_HINT.get(entry['status'], ''))
             status.setForeground(QColor(_STATUS_COLORS.get(entry["status"], ("#172B3A", ""))[0]))
             self.table.setItem(row, COL_STATUS, status)
@@ -1499,7 +1729,7 @@ class DiffWindow(QMainWindow):
                 if not path:
                     item.setForeground(QColor("#A2ADB5"))
                 elif side in sides:
-                    item.setForeground(QColor("#147D70"))
+                    item.setForeground(QColor(_SIDE_COLORS[side][0]))
                 self.table.setItem(row, column, item)
         self.table.blockSignals(False)
 
@@ -1519,7 +1749,7 @@ class DiffWindow(QMainWindow):
         search = self.name_filter_edit.text().strip().casefold()
         kind = self.type_filter_combo.currentText()
         extensions = {
-            "图片": {"jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "raw", "tif", "tiff"},
+            "图片": {ext[1:] for ext in PHOTO_EXTENSIONS},
             "视频": {"mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "ts"},
             "音频": {"mp3", "flac", "wav", "aac", "m4a", "ogg", "wma"},
             "文档": {"txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "md"},
@@ -1542,7 +1772,10 @@ class DiffWindow(QMainWindow):
             matching.append(entry)
             self._matching_indexes.append(idx)
         self._matching_count = len(matching)
+        self._displayed_indexes = set(self._matching_indexes[:self.MAX_DISPLAY])
         self._populate_table(matching[:self.MAX_DISPLAY])
+        if not matching and any(e['path_a'] or e['path_b'] for e in self.diff_entries):
+            self._empty_result('没有符合条件的文件', '调整搜索内容、文件类型或比较结果筛选后重试。')
         self._update_selection_label()
         self._update_scope_label()
 
@@ -1568,7 +1801,34 @@ class DiffWindow(QMainWindow):
                         self._selected_sides[idx] = sides
                     else:
                         self._selected_sides.pop(idx, None)
+            self._selection_edited(row)
+
+    def _selection_edited(self, row=None):
+        # Never expand to all matches when the last individual check is removed.
+        self.fill_scope_combo.setCurrentIndex(1)
+        if self.selected_only_cb.isChecked():
             self._apply_filters()
+            return
+        # A check does not change the filtered rows. Keep the thumbnails and scroll position.
+        self.table.blockSignals(True)
+        try:
+            for r in ([row] if row is not None else self._iter_visible_rows()):
+                item = self.table.item(r, COL_NAME)
+                if item is None:
+                    continue
+                index = item.data(Qt.ItemDataRole.UserRole)
+                if index is None or index >= len(self.diff_entries):
+                    continue
+                sides = self._selected_sides.get(index, set())
+                for col, side, key in ((COL_DIR_A, 'A', 'path_a'), (COL_DIR_B, 'B', 'path_b')):
+                    cell = self.table.item(r, col)
+                    path = self.diff_entries[index][key]
+                    if cell and path:
+                        cell.setText(('待处理 · ' if side in sides else '') + path)
+                        cell.setForeground(QColor(_SIDE_COLORS[side][0] if side in sides else '#2C4057'))
+        finally:
+            self.table.blockSignals(False)
+        self._update_selection_label()
 
     def _get_checked_indices(self):
         return [idx for idx, sides in sorted(self._selected_sides.items())
@@ -1583,12 +1843,12 @@ class DiffWindow(QMainWindow):
                 continue
             sides = self._selected_sides.get(idx, set())
             if "A" in sides and e["path_a"]:
-                key = os.path.normcase(os.path.abspath(e["path_a"]))
+                key = os.path.abspath(e["path_a"])
                 if key not in seen:
                     seen.add(key)
                     files.append((e["path_a"], e["size_a"], self.dir_a))
             if "B" in sides and e["path_b"]:
-                key = os.path.normcase(os.path.abspath(e["path_b"]))
+                key = os.path.abspath(e["path_b"])
                 if key not in seen:
                     seen.add(key)
                     files.append((e["path_b"], e["size_b"], self.dir_b))
@@ -1608,16 +1868,19 @@ class DiffWindow(QMainWindow):
                 cnt += 1
                 count_b += 1
                 sz += e["size_b"]
-        self.selection_label.setText(f"已勾选 A 中 {count_a} 个 / B 中 {count_b} 个 · {format_size(sz)}")
-        self.selection_label.setToolTip("勾选后可选择补齐、移动或删除，执行前会再次确认。筛选不会取消已有勾选。补齐默认使用当前筛选，改为“已勾选，只在一边的文件”后才使用勾选清单。")
+        hidden = len(set(checked) - getattr(self, '_displayed_indexes', set()))
+        note = f' · 含隐藏 {hidden:,} 行' if hidden else ''
+        self.selection_label.setText(f"已选 A {count_a:,} 个 / B {count_b:,} 个 · {format_size(sz)}{note}")
+        self.selection_label.setStyleSheet('color:#925306; font-weight:600;' if hidden else '')
+        self.selection_label.setToolTip("勾选后只补齐已勾选的单侧文件，包括当前未显示的勾选项。要扩大范围，请手动选择全部筛选结果。")
         has = cnt > 0 and not self._is_busy()
         self.delete_btn.setEnabled(has)
         self.move_btn.setEnabled(has)
         self._update_fill_actions()
 
-    def _set_all_check(self, checked):
+    def _set_all_check(self, checked, replace=False):
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        if not checked:
+        if not checked or replace:
             self._selected_sides.clear()
         self.table.blockSignals(True)
         for r in self._iter_visible_rows():
@@ -1630,6 +1893,8 @@ class DiffWindow(QMainWindow):
                 continue
             entry = self.diff_entries[idx]
             if checked and entry["status"] == STATUS_UNVERIFIED:
+                if replace:
+                    ci.setCheckState(Qt.CheckState.Unchecked)
                 continue
             ci.setCheckState(state)
             if checked:
@@ -1642,7 +1907,7 @@ class DiffWindow(QMainWindow):
             else:
                 self._selected_sides.pop(idx, None)
         self.table.blockSignals(False)
-        self._apply_filters()
+        self._selection_edited()
 
     def _select_by_dir(self, side):
         key = "path_a" if side == "A" else "path_b"
@@ -1665,9 +1930,10 @@ class DiffWindow(QMainWindow):
                 else:
                     self._selected_sides.pop(idx, None)
         self.table.blockSignals(False)
-        self._apply_filters()
+        self._selection_edited()
 
     def _set_action_enabled(self, enabled):
+        self.select_only_btn.setEnabled(enabled)
         self.select_all_btn.setEnabled(enabled)
         self.deselect_all_btn.setEnabled(enabled)
         self.select_a_btn.setEnabled(enabled)
@@ -1721,7 +1987,7 @@ class DiffWindow(QMainWindow):
         counts = {"A": 0, "B": 0}
         lines = []
         for path, size, source in files:
-            side = "A" if os.path.normcase(source) == os.path.normcase(self.dir_a) else "B"
+            side = "A" if os.path.abspath(source) == os.path.abspath(self.dir_a) else "B"
             counts[side] += 1
             lines.append(f"[{side}] {path}（{format_size(size)}）")
         dialog = QMessageBox(self)
@@ -1774,7 +2040,7 @@ class DiffWindow(QMainWindow):
         for idx, entry in enumerate(self.diff_entries):
             for side, key in (("A", "path_a"), ("B", "path_b")):
                 if entry[key]:
-                    path_key = os.path.normcase(os.path.abspath(entry[key]))
+                    path_key = os.path.abspath(entry[key])
                     self._operation_lookup.setdefault(path_key, []).append((idx, side))
         self._set_del_ui(True)
         self.results_btn.setEnabled(False)
@@ -1811,7 +2077,7 @@ class DiffWindow(QMainWindow):
             QTimer.singleShot(60, self._flush_successful_updates)
 
     def _apply_successful_file(self, path, refresh=True):
-        key = os.path.normcase(os.path.abspath(path))
+        key = os.path.abspath(path)
         applied = getattr(self, '_applied_successes', set())
         if key in applied:
             return
@@ -1822,7 +2088,7 @@ class DiffWindow(QMainWindow):
         if affected is None:
             affected = [(idx, side) for idx, entry in enumerate(self.diff_entries)
                         for side, field in (("A", "path_a"), ("B", "path_b"))
-                        if entry[field] and os.path.normcase(os.path.abspath(entry[field])) == key]
+                        if entry[field] and os.path.abspath(entry[field]) == key]
         for idx, side in affected:
             entry = self.diff_entries[idx]
             path_field, size_field = ("path_a", "size_a") if side == "A" else ("path_b", "size_b")
@@ -1843,9 +2109,9 @@ class DiffWindow(QMainWindow):
             return
         self._success_refresh_pending = False
         self.scan_results_a = [item for item in self.scan_results_a
-                               if os.path.normcase(os.path.abspath(item[0])) not in self._removed_paths]
+                               if os.path.abspath(item[0]) not in self._removed_paths]
         self.scan_results_b = [item for item in self.scan_results_b
-                               if os.path.normcase(os.path.abspath(item[0])) not in self._removed_paths]
+                               if os.path.abspath(item[0]) not in self._removed_paths]
         self.dir_a_label.setText(f"当前 {len(self.scan_results_a):,} 个文件")
         self.dir_b_label.setText(f"当前 {len(self.scan_results_b):,} 个文件")
         self._rebuild_folder_filter()
@@ -1869,6 +2135,7 @@ class DiffWindow(QMainWindow):
         self._success_refresh_pending = True
         self._flush_successful_updates()
         self._last_results = records
+        remember_result(self._last_operation, self._last_history_id, completion_text(records, cancelled))
         self._set_del_ui(False)
         self.results_btn.setEnabled(bool(records))
         self.status_label.setText(self._last_operation + " · " + summarize_results(records, cancelled))
@@ -1974,11 +2241,15 @@ class DiffWindow(QMainWindow):
         self.cleanup_btn.setEnabled(not busy)
         self.move_dest_edit.setEnabled(not busy)
         self._update_fill_actions()
+        for control in (self.scan_btn, self.advanced_btn, self.scope_label):
+            control.setVisible(not busy)
         self.status_label.setVisible(busy)
         self.progress_bar.setVisible(busy); self.cancel_btn.setVisible(busy)
         if busy: self.progress_bar.setValue(0)
 
     def _cancel_operation(self):
+        if self.fill_prepare_thread is not None:
+            self.fill_prepare_thread.cancel()
         for t in [self.scan_thread, self.compare_thread, self.delete_thread, self.move_thread, self.fill_thread, self.fill_check_thread]:
             if t and t.isRunning(): t.cancel()
 
@@ -1986,7 +2257,7 @@ class DiffWindow(QMainWindow):
         self._closing = True
         cancel_and_wait_for_threads(
             [self.scan_thread, self.compare_thread,
-              self.delete_thread, self.move_thread, self.fill_thread, self.fill_check_thread, *self._retired_threads],
+              self.delete_thread, self.move_thread, self.fill_thread, self.fill_prepare_thread, self.fill_check_thread, *self._retired_threads],
             self.status_bar.showMessage,
         )
         event.accept()

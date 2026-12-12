@@ -19,6 +19,14 @@ class CleanupSafetyError(FileChangedError):
     pass
 
 
+class SuspectedDuplicateMismatch(CleanupSafetyError):
+    """A size-only candidate proved different during the mandatory content check."""
+
+
+def is_size_only_group(group):
+    return bool(group.get('size_only')) or str(group.get('hash', '')).startswith('size-only:')
+
+
 def _plain_file(path, expected):
     current = os.path.abspath(path)
     chain = []
@@ -121,7 +129,7 @@ def build_retained_candidates(groups, scan_results, snapshots, selected_paths):
         if len(members) < 2:
             raise CleanupSafetyError('这组文件的比较结果不完整，请重新扫描后再清理。')
         retained = [item for item in members if item[0] not in selected]
-        size_only = bool(group.get('size_only')) or str(group['hash']).startswith('size-only:')
+        size_only = is_size_only_group(group)
         if not retained:
             note = '本组只比较了文件大小，未检查内容。' if size_only else ''
             raise CleanupSafetyError(note + '每组至少保留一个文件。请取消勾选要保留的文件，再继续清理。')
@@ -221,9 +229,9 @@ def retained_read_paths(mapping):
 def verify_retained_content(mapping, selected_path, hash_function, cancel_event=None):
     """Re-read both current files inside the worker's read/write reservation.
 
-    UI planning stays lightweight. Only an explicitly size-only group may use
-    metadata alone; a content-verified group must still contain two equal files
-    immediately before cleanup, independent of scan-time hashes and caches.
+    Size-only is a scan shortcut, never authorization to remove a file.
+    All groups, including retries from older releases, must contain two equal
+    files immediately before cleanup, independent of scan-time hashes and caches.
     The supplied hash function must always read fresh bytes and accept the
     optional cancellation event as its second positional argument.
     """
@@ -235,8 +243,6 @@ def verify_retained_content(mapping, selected_path, hash_function, cancel_event=
     retained_path = validate_retained_candidates(mapping, selected_path)
     candidates = mapping[normalize_path(selected_path)]
     candidate = next(row for row in candidates if row['path'] == retained_path)
-    if candidate.get('size_only'):
-        return retained_path
     selected_before = snapshot_file(selected_path)
     paths = [selected_path, retained_path]
     large_paths = [path for path, size in (
@@ -259,9 +265,12 @@ def verify_retained_content(mapping, selected_path, hash_function, cancel_event=
         raise CleanupSafetyError('未能重新检查文件内容。本项未执行，请重新扫描：' + str(error)) from error
     check_cancelled()
     require_snapshot(selected_path, selected_before)
-    validate_retained_candidates(mapping, selected_path)
+    if validate_retained_candidates(mapping, selected_path) != retained_path:
+        raise CleanupSafetyError('复核时保留文件已变化。本项未执行，请重新扫描。')
     if not all(values):
         raise CleanupSafetyError('无法重新检查待清理文件与保留文件的内容。本项未执行，请重新扫描。')
     if values[0] != values[1]:
+        if candidate.get('size_only'):
+            raise SuspectedDuplicateMismatch('大小相同，但与保留文件的内容不同。已跳过，原文件保留。')
         raise CleanupSafetyError('待清理文件与保留文件的内容已经不同。本项未执行，请重新扫描后再选择。')
     return retained_path

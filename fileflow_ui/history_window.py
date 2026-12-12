@@ -4,16 +4,19 @@ import logging
 import os
 from datetime import datetime
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, QRect
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QPushButton, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget, QStyledItemDelegate, QStyle, QStyleOptionViewItem,
+    QPlainTextEdit, QFrame,
 )
 
 from app_runtime import APP_NAME
 from operation_history import HistoryStore
+from operation_results import ResultBadgeDelegate
+from transfer_journal import TRANSFER_KINDS, recover_interrupted
 from theme import attach_empty_state, card, icon, make_header, style_table
 from ui_text import operation_label
 
@@ -23,6 +26,46 @@ def _local_time(value):
         return datetime.fromisoformat(value).astimezone().strftime('%Y-%m-%d %H:%M:%S')
     except (ValueError, TypeError):
         return str(value)
+
+
+class _TaskLine(QStyledItemDelegate):
+    """Keep operation names and dates readable even when paths are elided."""
+    def paint(self, painter, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        if index.column() == 0:
+            title, _, detail = cell.text.partition(' ')
+        else:
+            title, _, detail = cell.text.partition(' · ')
+        cell.text = ''
+        cell.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
+        painter.save()
+        painter.setClipRect(cell.rect)
+        x = cell.rect.left() + 12
+        width = cell.rect.width() - 24
+        center = cell.rect.center().y()
+        align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        font = cell.font
+        font.setPixelSize(13)
+        font.setBold(index.column() == 1)
+        painter.setFont(font)
+        painter.setPen(QColor('#142B43'))
+        painter.drawText(QRect(x, center - 21, width, 21), align, title)
+        font.setPixelSize(12)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor('#586D82'))
+        text = painter.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideMiddle, max(width, 0))
+        painter.drawText(QRect(x, center + 1, width, 21), align, text)
+        painter.restore()
+
+
+def _search_box(prompt):
+    search = QLineEdit()
+    search.setPlaceholderText(prompt)
+    search.setClearButtonEnabled(True)
+    search.addAction(icon('search', '#63778B', 16), QLineEdit.ActionPosition.LeadingPosition)
+    return search
 
 
 class HistoryWindow(QMainWindow):
@@ -48,10 +91,10 @@ class HistoryWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setContentsMargins(24, 18, 24, 16)
         layout.setSpacing(14)
-        layout.addWidget(make_header('WORKSPACE / 06', '操作历史',
-                                    '查找以前的操作，查看每个文件的结果和失败原因。'))
+        layout.addWidget(make_header('任务管理', '操作历史',
+                                    '查看文件处理结果，继续中断的复制或补齐任务，或重试失败文件。'))
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet('color:#A14D42;background:#FFF0EB;padding:10px;border-radius:6px;')
@@ -61,9 +104,10 @@ class HistoryWindow(QMainWindow):
         layout.addWidget(self.pages, 1)
         self._build_list()
         self._build_detail()
-        self.storage_label = QLabel('记录保存在这台电脑上，重启后仍可查看。重试的结果会另存一条记录，可返回查看上一次操作。')
+        self.storage_label = QLabel('记录只保存在本机，双击记录可查看文件明细。')
         self.storage_label.setObjectName('muted')
         self.storage_label.setWordWrap(True)
+        self.pages.currentChanged.connect(lambda index: self.storage_label.setVisible(index == 0))
         layout.addWidget(self.storage_label)
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -83,35 +127,44 @@ class HistoryWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
+        frame, content = card('')
+        content.setContentsMargins(16, 14, 16, 12)
+        content.setSpacing(12)
         filters = QHBoxLayout()
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText('搜索来源或目标文件夹、记录编号')
+        filters.setSpacing(9)
+        self.search_edit = _search_box('搜索文件夹或记录编号')
         self.search_edit.setToolTip('按文件夹路径或记录编号搜索；用右侧下拉框筛选操作类型和完成情况。')
         filters.addWidget(self.search_edit, 1)
         self.kind_combo = QComboBox()
+        self.kind_combo.setMinimumWidth(136)
         self.kind_combo.addItem('全部操作', '')
         for kind in ('文件拷贝', '目录补齐', '删除', '移动', '批量重命名', '重命名撤销'):
             self.kind_combo.addItem(operation_label(kind), kind)
         self.kind_combo.setToolTip('选择要查看的操作类型，不会更改以前的记录。')
         filters.addWidget(self.kind_combo)
         self.state_combo = QComboBox()
+        self.state_combo.setMinimumWidth(126)
         self.state_combo.addItems(['全部状态', '已完成', '部分完成', '未完成', '已取消'])
         self.state_combo.setToolTip('按整次操作的完成情况筛选；打开记录可查看每个文件的结果。')
         filters.addWidget(self.state_combo)
         refresh = QPushButton('刷新')
+        refresh.setIcon(icon('reset', '#586D82', 16))
         refresh.clicked.connect(self.refresh)
         filters.addWidget(refresh)
-        layout.addLayout(filters)
-        frame, content = card('已保存的操作', '双击一条记录，或点击「查看结果」，了解每个文件是否处理成功。')
+        content.addLayout(filters)
         self.task_table = QTableWidget(0, 5)
-        self.task_table.setHorizontalHeaderLabels(['执行时间', '操作 / 文件夹', '完成情况', '文件处理结果', '查看结果'])
+        self.task_table.setHorizontalHeaderLabels(['执行时间', '操作与文件夹', '状态', '文件处理结果', '操作'])
         self._setup_table(self.task_table)
-        self.task_table.setColumnWidth(0, 158)
-        self.task_table.setColumnWidth(1, 255)
-        self.task_table.setColumnWidth(2, 88)
-        self.task_table.setColumnWidth(4, 80)
+        self.task_table.verticalHeader().setDefaultSectionSize(60)
+        self.task_table.setColumnWidth(0, 119)
+        self.task_table.setColumnWidth(1, 231)
+        self.task_table.setColumnWidth(2, 96)
+        self.task_table.setColumnWidth(4, 103)
+        for col in (0, 1):
+            self.task_table.setItemDelegateForColumn(col, _TaskLine(self.task_table))
+        self.task_table.setItemDelegateForColumn(2, ResultBadgeDelegate(self.task_table))
         self.task_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        attach_empty_state(self.task_table, '还没有操作记录', '文件操作完成后，结果会自动保存在这里。', 'files')
+        self.task_empty = attach_empty_state(self.task_table, '还没有操作记录', '文件操作完成后，结果会自动保存在这里。', 'history')
         self.task_table.cellDoubleClicked.connect(self._open_task_row)
         self.task_table.cellClicked.connect(lambda row, column: self._open_task_row(row) if column == 4 else None)
         content.addWidget(self.task_table, 1)
@@ -126,7 +179,7 @@ class HistoryWindow(QMainWindow):
         self.task_next.clicked.connect(lambda: self._task_page(1))
         paging.addWidget(self.task_previous)
         paging.addWidget(self.task_next)
-        layout.addLayout(paging)
+        content.addLayout(paging)
         self.pages.addWidget(page)
 
     def _build_detail(self):
@@ -135,7 +188,8 @@ class HistoryWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(11)
         top = QHBoxLayout()
-        back = QPushButton('← 返回操作列表')
+        back = QPushButton('返回操作列表')
+        back.setIcon(icon('undo', '#586D82', 16))
         back.clicked.connect(self.show_list)
         top.addWidget(back)
         self.parent_button = QPushButton('查看上一次操作')
@@ -143,22 +197,36 @@ class HistoryWindow(QMainWindow):
         self.parent_button.clicked.connect(self._open_parent)
         top.addWidget(self.parent_button)
         top.addStretch()
+        self.resume_button = QPushButton('继续剩余文件')
+        self.resume_button.setProperty('role', 'primary')
+        self.resume_button.setIcon(icon('play', '#FFFFFF', 16))
+        self.resume_button.clicked.connect(self._resume)
+        top.addWidget(self.resume_button)
         self.retry_button = QPushButton('重试失败文件')
-        self.retry_button.setProperty('role', 'primary')
+        self.retry_button.setIcon(icon('reset', '#087F72', 16))
         self.retry_button.clicked.connect(self._retry)
         top.addWidget(self.retry_button)
         layout.addLayout(top)
-        frame, info = card('操作详情')
+        frame, info = card('')
+        info.setContentsMargins(16, 12, 16, 12)
+        info.setSpacing(8)
+        line = QHBoxLayout()
         self.detail_title = QLabel()
         self.detail_title.setObjectName('sectionTitle')
-        info.addWidget(self.detail_title)
+        line.addWidget(self.detail_title)
         self.detail_summary = QLabel()
         self.detail_summary.setWordWrap(True)
-        info.addWidget(self.detail_summary)
-        self.detail_paths = QLabel()
-        self.detail_paths.setWordWrap(True)
-        self.detail_paths.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail_paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.detail_summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.detail_summary.setObjectName('muted')
+        line.addWidget(self.detail_summary, 1)
+        info.addLayout(line)
+        self.detail_paths = QPlainTextEdit()
+        self.detail_paths.setReadOnly(True)
+        self.detail_paths.setFrameShape(QFrame.Shape.NoFrame)
+        self.detail_paths.setTabChangesFocus(True)
+        self.detail_paths.setFixedHeight(86)
+        self.detail_paths.setStyleSheet('QPlainTextEdit { color:#475F76; background:#F5F8FB; '
+                                       'border-radius:7px; padding:2px 6px; font-size:12px; }')
         info.addWidget(self.detail_paths)
         self.retry_hint = QLabel('只重试这次操作中标为「失败」的文件，执行前会检查当前文件和目标位置，再请你确认。'
                                 '成功、跳过和未处理的文件不会重试。重试结果另存一条记录，原记录保持不变。')
@@ -167,26 +235,30 @@ class HistoryWindow(QMainWindow):
         info.addWidget(self.retry_hint)
         layout.addWidget(frame)
         filters = QHBoxLayout()
-        self.record_search = QLineEdit()
-        self.record_search.setPlaceholderText('搜索文件路径或失败原因')
+        self.record_search = _search_box('搜索文件路径或失败原因')
         self.record_search.setToolTip('搜索本次操作的全部文件，不限于当前页。')
         self.record_search.textChanged.connect(self._reset_records)
         filters.addWidget(self.record_search, 1)
         self.record_status = QComboBox()
+        self.record_status.setMinimumWidth(122)
         self.record_status.addItems(['全部结果', '失败', '未处理', '成功', '跳过', '未能验证'])
         self.record_status.setToolTip('「未处理」表示没有执行；「未能验证」表示还无法确认结果，需要重新检查文件。')
         self.record_status.currentTextChanged.connect(self._reset_records)
         filters.addWidget(self.record_status)
-        layout.addLayout(filters)
+        table_frame, content = card('')
+        content.setContentsMargins(14, 11, 14, 11)
+        content.setSpacing(9)
+        content.addLayout(filters)
         self.record_table = QTableWidget(0, 4)
         self.record_table.setHorizontalHeaderLabels(['结果', '原文件', '目标位置', '原因 / 下一步'])
         self._setup_table(self.record_table)
-        self.record_table.setColumnWidth(0, 80)
-        self.record_table.setColumnWidth(1, 255)
-        self.record_table.setColumnWidth(2, 280)
+        self.record_table.setColumnWidth(0, 94)
+        self.record_table.setColumnWidth(1, 180)
+        self.record_table.setColumnWidth(2, 225)
+        self.record_table.setItemDelegateForColumn(0, ResultBadgeDelegate(self.record_table))
         self.record_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         attach_empty_state(self.record_table, '当前筛选没有结果', '可切换结果分类或清空搜索条件。', 'search')
-        layout.addWidget(self.record_table, 1)
+        content.addWidget(self.record_table, 1)
         paging = QHBoxLayout()
         self.record_page_label = QLabel()
         self.record_page_label.setObjectName('muted')
@@ -197,9 +269,11 @@ class HistoryWindow(QMainWindow):
         self.record_next.clicked.connect(lambda: self._record_page(1))
         paging.addWidget(self.record_previous)
         paging.addWidget(self.record_next)
-        layout.addLayout(paging)
+        content.addLayout(paging)
+        layout.addWidget(table_frame, 1)
         actions = QHBoxLayout()
         copy_button = QPushButton('复制全部结果文字')
+        copy_button.setIcon(icon('copy', '#586D82', 16))
         copy_button.setToolTip('将本次操作的全部文件结果复制为文字，可粘贴到表格或聊天；包含其他页和筛选隐藏的文件，不会复制文件本身。')
         copy_button.clicked.connect(self._copy_records)
         actions.addWidget(copy_button)
@@ -209,6 +283,7 @@ class HistoryWindow(QMainWindow):
         open_source.clicked.connect(lambda: self._open_directory(False))
         actions.addWidget(open_source)
         open_target = QPushButton('打开目标文件夹')
+        open_target.setIcon(icon('folder_fill', '#087F72', 16))
         open_target.setToolTip('打开选中文件在记录中对应的目标文件夹。')
         open_target.clicked.connect(lambda: self._open_directory(True))
         actions.addWidget(open_target)
@@ -218,6 +293,7 @@ class HistoryWindow(QMainWindow):
 
     @staticmethod
     def _setup_table(table):
+        table.setWordWrap(False)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -238,7 +314,22 @@ class HistoryWindow(QMainWindow):
     def _update_retry_button(self):
         task = self._current_task or {}
         connected = self.receivers(self.retry_requested) > 0
+        remaining = task.get('counts', {}).get('未处理', 0) if task.get('kind') in TRANSFER_KINDS else 0
+        self.resume_button.setVisible(bool(remaining))
+        self.resume_button.setEnabled(connected and bool(remaining))
+        self.resume_button.setText(f'继续剩余 {remaining:,} 项')
+        self.resume_button.setToolTip('仅继续这条记录中所有未处理的文件，包括其他页和筛选隐藏的文件。'
+                                      '中断的单个文件会从头复制，已有文件不会自动覆盖。')
+        self.retry_hint.setText(
+            '继续时只处理未完成的文件，单个文件从头复制。会重新检查来源和目标，再请你确认。'
+            '失败文件可单独重试。结果另存一条记录，原记录保持不变。'
+            if remaining else
+            '只重试这次操作中标为「失败」的文件，执行前会检查当前文件和目标位置，再请你确认。'
+            '成功、跳过和未处理的文件不会重试。重试结果另存一条记录，原记录保持不变。')
         self.retry_button.setEnabled(connected and bool(task.get('counts', {}).get('失败')))
+        failed = bool(task.get('counts', {}).get('失败'))
+        self.retry_button.setVisible(failed)
+        self.retry_hint.setVisible(bool(remaining or failed))
         self.retry_button.setToolTip('重试这条记录中的全部失败文件，包含其他页和筛选隐藏的失败文件；检查后再请你确认。'
                                     if connected else '请从主窗口打开「操作历史」后，再重试失败文件。')
 
@@ -255,6 +346,7 @@ class HistoryWindow(QMainWindow):
     def refresh(self, *_):
         try:
             store = self._ensure_store()
+            recover_interrupted(store)
             query = self.search_edit.text().strip()
             kind = self.kind_combo.currentData() or ''
             state = '' if self.state_combo.currentIndex() == 0 else self.state_combo.currentText()
@@ -266,19 +358,34 @@ class HistoryWindow(QMainWindow):
             if 0 <= previous_row < len(self.tasks):
                 selected_id = self.tasks[previous_row]['id']
             self.tasks = store.list_tasks(query, kind, state, self.TASK_PAGE_SIZE, self._task_offset)
+            filtered = bool(query or kind or state)
+            self.task_table.setProperty('emptyStateTitle', '没有匹配的记录' if filtered else '还没有操作记录')
+            self.task_table.setProperty('emptyStateHint', '试试其他关键词或切换筛选条件。' if filtered
+                                       else '文件操作完成后，结果会自动保存在这里。')
             self.task_table.setRowCount(len(self.tasks))
+            self.task_empty.refresh()
             for row, task in enumerate(self.tasks):
                 values = (_local_time(task['completed_at']), operation_label(task['kind']) + ' · ' +
                           (task['target_dir'] or ' / '.join(task['source_dirs']) or '本地文件'),
-                          task['state'], task['summary'].split(' · ', 1)[-1], '查看结果')
+                          task['state'], task['summary'].split(' · ', 1)[-1],
+                          '查看并继续' if task['kind'] in TRANSFER_KINDS
+                          and task['counts'].get('未处理') else '查看结果')
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setToolTip(value if column != 1 else '\n'.join(
                         [operation_label(task['kind']), *task['source_dirs'], task['target_dir'], '记录编号：' + task['id']]))
                     if column == 2:
                         item.setForeground(QColor('#147D70' if value == '已完成' else '#A16C35'))
+                    elif column == 3:
+                        font = item.font()
+                        font.setPixelSize(12)
+                        item.setFont(font)
                     elif column == 4:
-                        item.setForeground(QColor('#147D70'))
+                        item.setForeground(QColor('#087F72'))
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
                     self.task_table.setItem(row, column, item)
                 if task['id'] == selected_id:
                     self.task_table.selectRow(row)
@@ -350,15 +457,13 @@ class HistoryWindow(QMainWindow):
             self.detail_title.setText(operation_label(task['kind']) + ' · ' + _local_time(task['completed_at']))
             self.detail_summary.setText(task['summary'])
             source_dirs = task['source_dirs']
-            sources = '\n'.join(source_dirs[:3]) or '见下方文件结果'
-            if len(source_dirs) > 3:
-                sources += '\n…另有 %d 个文件夹，悬停此处或点击「复制全部结果文字」查看完整路径' % (len(source_dirs) - 3)
+            sources = '\n'.join(source_dirs) or '见下方文件结果'
             lines = ['来源文件夹：' + sources, '目标文件夹：' + (task['target_dir'] or '见下方文件结果'),
                      '开始：' + _local_time(task['started_at']) + '    完成：' + _local_time(task['completed_at']),
                      '记录编号：' + task['id']]
             if task['parent_id']:
                 lines.append('上一次操作的记录编号：' + task['parent_id'])
-            self.detail_paths.setText('\n'.join(lines))
+            self.detail_paths.setPlainText('\n'.join(lines))
             self.detail_paths.setToolTip('\n'.join(source_dirs + [task['target_dir']]))
             self.parent_button.setVisible(bool(task['parent_id']))
             self.pages.setCurrentIndex(1)
@@ -436,14 +541,24 @@ class HistoryWindow(QMainWindow):
             self.record_page_label.setText('找不到这个文件夹。请确认文件夹是否已移动，或重新连接移动硬盘、网络共享后再试。')
 
     def _retry(self):
+        self._request_records('失败')
+
+    def _resume(self):
+        self._request_records('未处理')
+
+    def _request_records(self, status):
         if self._current_task is None or self.receivers(self.retry_requested) == 0:
             return
         try:
-            task = self._store.get_task(self._current_task['id'])
+            task = self._store.get_task(self._current_task['id'], include_records=False)
             if task is None:
                 return
-            failed = [row for row in task['records'] if row.get('status') == '失败']
-            if failed:
-                self.retry_requested.emit(task, failed)
+            if status == '未处理':
+                if task['kind'] not in TRANSFER_KINDS:
+                    return
+                task['resume_pending'] = True
+            rows = self._store.all_records(task['id'], status=status)
+            if rows:
+                self.retry_requested.emit(task, rows)
         except Exception as error:
             self._error(error)

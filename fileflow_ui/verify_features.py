@@ -117,7 +117,7 @@ def main():
 
         with patch.object(FillPlanDialog, 'exec', accept_preflight):
             merged._start_fill('A')
-            wait_for(app, lambda: merged.fill_thread is None)
+            wait_for(app, lambda: not merged._is_busy())
         assert len(merged._last_fill_results) == 3
         assert all(row['status'] == '成功' for row in merged._last_fill_results)
         assert preserved.read_bytes() == b'keep this different target content'
@@ -134,7 +134,7 @@ def main():
         direction[0] = 'A'
         with patch.object(FillPlanDialog, 'exec', accept_preflight):
             merged._start_fill('B')
-            wait_for(app, lambda: merged.fill_thread is None)
+            wait_for(app, lambda: not merged._is_busy())
         assert len(merged._last_fill_results) == 1
         assert merged._last_fill_results[0]['status'] == '成功'
         assert (source / '补回' / '现场记录.txt').read_bytes() == b'only in B'

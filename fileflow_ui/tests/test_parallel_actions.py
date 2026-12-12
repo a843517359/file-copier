@@ -153,9 +153,8 @@ class ParallelActionTests(unittest.TestCase):
                 self.assertTrue(self.path.exists())
         self.assert_no_leases()
 
-    def test_files_changed_during_actual_hashing_are_never_cached(self):
-        for hash_function, cache in [(compute_file_hash, dedup._hash_cache),
-                                     (compute_partial_hash, dedup._partial_hash_cache)]:
+    def test_files_changed_during_actual_hashing_return_no_digest(self):
+        for hash_function in (compute_file_hash, compute_partial_hash):
             self.path.write_bytes(b'AAAA')
             initial = self.path.stat()
             real_hasher = dedup.xxhash.xxh128()
@@ -172,11 +171,8 @@ class ParallelActionTests(unittest.TestCase):
                 def hexdigest(self):
                     return real_hasher.hexdigest()
 
-            with dedup._cache_lock:
-                cache.pop(str(self.path), None)
             with patch('dedup.xxhash.xxh128', return_value=ChangingHasher()):
                 self.assertEqual(hash_function(str(self.path)), '')
-            self.assertNotIn(str(self.path), cache)
 
     def test_difference_reads_are_refused_while_another_window_writes(self):
         scanner = DiffScanThread(str(self.source), str(self.target), 0, 100)

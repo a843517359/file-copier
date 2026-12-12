@@ -4,18 +4,17 @@ Python + PyQt6 — 重复文件识别与多目录比对模块
 """
 import sys
 import os
-import pickle
+import ctypes
+from ctypes import wintypes
 import shutil
 import xxhash
-import atexit
 import send2trash
 import subprocess
 from pathlib import Path
 from typing import Optional
 import time
 import threading
-import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED, Future
+from concurrent.futures import wait, FIRST_COMPLETED
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -31,8 +30,10 @@ from PyQt6.QtGui import QFont, QBrush, QColor
 from utils import SIZE_UNITS, UNIT_TO_BYTES, parse_size, format_size, format_count
 from recent_dirs import select_directory, select_directories, remember_directory
 from app_runtime import cancel_and_wait_for_threads, get_app_data_dir
-from disk_utils import LARGE_FILE_HASH_THRESHOLD, StorageAwareHashExecutor
-from theme import make_header, icon, attach_empty_state
+from disk_utils import GLOBAL_HASH_WORKERS, LARGE_FILE_HASH_THRESHOLD, StorageAwareHashExecutor
+from theme import make_header, icon, attach_empty_state, card
+from directory_widgets import PathLineEdit
+from photo_preview import add_group_thumbnail
 from operation_results import (OperationResultsDialog, describe_file_error,
                                summarize_results)
 from operation_history import record_operation
@@ -41,6 +42,7 @@ from file_identity import (FileChangedError, snapshot_file, snapshot_from_stat,
 from task_guard import reserve_paths, TaskConflictError, normalize_path
 from cleanup_safety import (retained_read_paths, validate_retained_candidates,
                             build_retained_candidates, CleanupSafetyError,
+                            is_size_only_group, SuspectedDuplicateMismatch,
                             verify_retained_content)
 
 
@@ -48,6 +50,45 @@ def _retained_record(mapping, path):
     if not isinstance(mapping, dict):
         return None
     return mapping.get(normalize_path(path), [])
+
+
+def _suspected_cleanup_notice(retained):
+    count = sum(any(candidate.get('size_only') for candidate in candidates)
+                for candidates in (retained or {}).values())
+    if not count:
+        return ''
+    return (f'\n\n其中 {count} 个文件仅大小相同。将逐个与保留文件核对完整内容，'
+            '内容不同或无法核对时会保留原文件。检查大文件可能需要一些时间。')
+
+
+def _group_panel(suspected=False):
+    """Space-efficient group header and rows, including the copy selection dialog."""
+    box = QGroupBox()
+    border = '#E7CC95' if suspected else '#DCE5EE'
+    box.setStyleSheet(
+        'QGroupBox { background: #FFFFFF; border: 1px solid ' + border +
+        '; border-radius: 12px; margin: 0; padding: 0; }')
+    layout = QVBoxLayout(box)
+    layout.setContentsMargins(14, 10, 14, 12)
+    layout.setSpacing(7)
+    return box, layout
+
+
+def _scope_heading(layout, title, glyph, tone):
+    mark = QLabel()
+    mark.setPixmap(icon(glyph, tone, 18).pixmap(18, 18))
+    layout.addWidget(mark)
+    label = QLabel(title)
+    label.setObjectName('sectionTitle')
+    layout.addWidget(label)
+
+
+def _file_decision(label, selected, action):
+    label.setText(action if selected else '保留')
+    colors = ('#FFF0EB', '#A8442F') if selected else ('#E4F5EF', '#146A59')
+    label.setStyleSheet(
+        f'background: {colors[0]}; color: {colors[1]}; border-radius: 5px;'
+        'font-size: 12px; font-weight: 600; padding: 3px 8px;')
 
 
 class _FilePathCheckBox(QCheckBox):
@@ -62,42 +103,25 @@ class _FilePathCheckBox(QCheckBox):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.setText(self.fontMetrics().elidedText(
-            self._display_path, Qt.TextElideMode.ElideMiddle, max(40, self.width() - 28)))
+        label = self.fontMetrics().elidedText(
+            self._display_path, Qt.TextElideMode.ElideMiddle, max(40, self.width() - 28))
+        self.setText(label.replace('&', '&&'))
 
 
-# ── 全局哈希缓存（完整哈希与取样哈希分开持久化） ──
-def _get_legacy_cache_dir() -> str:
-    """旧版缓存目录，用于自动迁移已有的完整哈希缓存。"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+# Crash markers are plain text. Digest files from older releases are ignored.
+def _legacy_app_directory() -> str:
+    entry = sys.executable if getattr(sys, "frozen", False) else __file__
+    return os.path.dirname(os.path.abspath(entry))
 
-_CACHE_DIR = os.path.join(get_app_data_dir(), "cache")
-_CACHE_FILE = os.path.join(_CACHE_DIR, "full_hash_cache.pkl")
-_PARTIAL_CACHE_FILE = os.path.join(_CACHE_DIR, "partial_hash_cache.pkl")
-_LEGACY_CACHE_FILE = os.path.join(
-    _get_legacy_cache_dir(), "_hash_cache.pkl")
-_MAX_CACHE_ENTRIES = 1000000
-_CACHE_VERSION = 3
-_PARTIAL_CACHE_VERSION = 2
-_CACHE_CHECKPOINT_SECONDS = 60.0
+
 _MEDIUM_SAMPLE_THRESHOLD = 128 * 1024 * 1024
 _MEDIUM_SAMPLE_POINTS = 5
 _MEDIUM_SAMPLE_BYTES = 512 * 1024
 _LARGE_SAMPLE_POINTS = 9
 _LARGE_SAMPLE_BYTES = 1024 * 1024
-_hash_cache: dict[str, tuple[str, float, int]] = {}
-_partial_hash_cache: dict[str, tuple[str, float, int, str]] = {}
-_cache_lock = threading.Lock()          # 多窗口并发哈希时保护缓存读写
-_checkpoint_lock = threading.Lock()
-_save_executor = ThreadPoolExecutor(max_workers=1)
-_cache_generation = 0
-_cache_dirty = False
-_last_checkpoint_monotonic = time.monotonic()
 
 # ── 崩溃追踪：每个哈希 worker 持有一个正在处理文件标记 ──
-_CRASH_LOG = os.path.join(_get_legacy_cache_dir(), "_hash_crash.txt")
+_CRASH_LOG = os.path.join(_legacy_app_directory(), "_hash_crash.txt")
 _HASH_MARKER_DIR = os.path.join(get_app_data_dir(), "hash-inflight")
 _SKIP_PATHS: set[str] = set()  # 已知会导致崩溃的文件路径
 
@@ -107,15 +131,36 @@ def _skip_path_key(path: str) -> str:
 
 
 def _process_is_running(pid: int) -> bool:
+    """Keep a marker whenever liveness cannot be determined reliably."""
+    if not 0 < pid <= 0xFFFFFFFF:
+        return False
     if pid == os.getpid():
         return True
+    if os.name == 'nt':
+        # SYNCHRONIZE is sufficient to test whether the handle is signalled.
+        # os.kill(pid, 0) is not a read-only probe on Windows.
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER indicates that no process has this PID.
+            return ctypes.get_last_error() != 87
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except (OSError, SystemError):
+    except ProcessLookupError:
         return False
+    except OSError:
+        return True
+    return True
 
 
 def _load_skip_list() -> None:
@@ -141,7 +186,7 @@ def _load_skip_list() -> None:
             try:
                 pid = int(entry.name.split("-", 1)[0])
             except (ValueError, IndexError):
-                pid = -1
+                continue
             # 当前 PID 的文件只可能来自 PID 复用后的旧进程；本函数仅在
             # 模块初始化时调用，此时当前进程还没有启动任何哈希任务。
             if pid != os.getpid() and _process_is_running(pid):
@@ -188,160 +233,8 @@ def _clear_hash_marker(marker_path: str) -> None:
         pass
 
 
-def _read_cache_file(path: str, expected_version: int):
-    try:
-        with open(path, "rb") as cache_file:
-            raw = pickle.load(cache_file)
-        if (not isinstance(raw, dict)
-                or raw.get("_v") != expected_version
-                or not isinstance(raw.get("entries"), dict)):
-            return None
-        return raw["entries"]
-    except (FileNotFoundError, pickle.UnpicklingError, KeyError,
-            ValueError, EOFError, OSError, TypeError):
-        return None
-
-
-def _atomic_write_cache(path: str, data: dict) -> None:
-    """Write one cache through a same-directory temporary file."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temp_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-                mode="wb", delete=False, dir=os.path.dirname(path),
-                prefix=".cache-", suffix=".tmp") as cache_file:
-            temp_path = cache_file.name
-            pickle.dump(data, cache_file, protocol=pickle.HIGHEST_PROTOCOL)
-            cache_file.flush()
-            os.fsync(cache_file.fileno())
-        os.replace(temp_path, path)
-        temp_path = ""
-    finally:
-        if temp_path:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-
-
-def _trim_cache_items(items: list) -> list:
-    if len(items) > _MAX_CACHE_ENTRIES:
-        items.sort(key=lambda item: item[1][1])
-        return items[-_MAX_CACHE_ENTRIES:]
-    return items
-
-
-def _cache_payload(version: int, items: list) -> dict:
-    return {
-        "_v": version,
-        "entries": dict(_trim_cache_items(items)),
-    }
-
-
-def _load_hash_cache() -> None:
-    """Load both caches and migrate the legacy full-hash cache once."""
-    global _hash_cache, _partial_hash_cache
-    global _cache_dirty, _cache_generation
-
-    full_entries = _read_cache_file(_CACHE_FILE, _CACHE_VERSION)
-    migrated = False
-    if full_entries is None:
-        full_entries = _read_cache_file(_LEGACY_CACHE_FILE, _CACHE_VERSION)
-        migrated = full_entries is not None
-    partial_entries = _read_cache_file(
-        _PARTIAL_CACHE_FILE, _PARTIAL_CACHE_VERSION)
-
-    _hash_cache = full_entries or {}
-    _partial_hash_cache = partial_entries or {}
-    if migrated:
-        _cache_generation += 1
-        _cache_dirty = True
-        try:
-            _atomic_write_cache(
-                _CACHE_FILE,
-                _cache_payload(_CACHE_VERSION,
-                               list(_hash_cache.items())),
-            )
-            _cache_dirty = False
-        except OSError:
-            pass
-
-
-def _snapshot_caches():
-    with _cache_lock:
-        return (
-            list(_hash_cache.items()),
-            list(_partial_hash_cache.items()),
-            _cache_generation,
-        )
-
-
-def _save_cache_worker() -> None:
-    """Snapshot and atomically persist full and partial caches."""
-    global _cache_dirty
-    try:
-        full_items, partial_items, generation = _snapshot_caches()
-        _atomic_write_cache(
-            _CACHE_FILE,
-            _cache_payload(_CACHE_VERSION, full_items),
-        )
-        _atomic_write_cache(
-            _PARTIAL_CACHE_FILE,
-            _cache_payload(_PARTIAL_CACHE_VERSION, partial_items),
-        )
-        with _cache_lock:
-            if generation == _cache_generation:
-                _cache_dirty = False
-    except Exception:
-        # 缓存失败不能中断扫描；保留 dirty 状态供下一检查点重试。
-        with _cache_lock:
-            _cache_dirty = True
-
-
-def save_hash_cache() -> None:
-    """Queue a non-blocking atomic save of both caches."""
-    _save_executor.submit(_save_cache_worker)
-
-
-def _maybe_checkpoint_cache() -> None:
-    """Persist dirty cache data at most once per 60 seconds while hashing."""
-    global _last_checkpoint_monotonic
-    now = time.monotonic()
-    with _cache_lock:
-        dirty = _cache_dirty
-    with _checkpoint_lock:
-        if (not dirty
-                or now - _last_checkpoint_monotonic
-                < _CACHE_CHECKPOINT_SECONDS):
-            return
-        _last_checkpoint_monotonic = now
-    save_hash_cache()
-
-
-def _save_hash_cache_sync() -> None:
-    """Synchronously and atomically persist both caches at normal exit."""
-    try:
-        full_items, partial_items, _ = _snapshot_caches()
-        _atomic_write_cache(
-            _CACHE_FILE,
-            _cache_payload(_CACHE_VERSION, full_items),
-        )
-        _atomic_write_cache(
-            _PARTIAL_CACHE_FILE,
-            _cache_payload(_PARTIAL_CACHE_VERSION, partial_items),
-        )
-    except Exception:
-        pass
-
-
 def compute_file_hash(filepath: str, cancel_event: threading.Event = None) -> str:
-    """计算文件 xxHash (xxh128)。
-    Always read current content; metadata alone cannot prove cache freshness.
-    Persist results for format compatibility, but never authorize comparisons
-    from them. On Windows st_ctime is creation time, and an in-place writer can
-    preserve both size and modification time.
-    """
-    global _cache_generation, _cache_dirty
+    """Stream a fresh xxHash128 digest, checking the file identity throughout."""
     abspath = os.path.abspath(filepath)
 
     # 已知会导致崩溃的文件 → 跳过
@@ -372,16 +265,7 @@ def compute_file_hash(filepath: str, cancel_event: threading.Event = None) -> st
                 return ""
         if not same_snapshot(initial, snapshot_file(abspath)):
             return ""
-        result = h.hexdigest()
-        try:
-            with _cache_lock:
-                _hash_cache[abspath] = (result, initial['mtime_ns'] / 10**9, initial['size'], initial)
-                _cache_generation += 1
-                _cache_dirty = True
-            _maybe_checkpoint_cache()
-        except OSError:
-            pass
-        return result
+        return h.hexdigest()
     except (OSError, FileChangedError):
         return ""
     finally:
@@ -422,14 +306,13 @@ def compute_partial_hash(filepath: str, head_bytes: int = 4096,
     """计算自适应取样哈希（xxh128），用于快速排除非重复文件。
     小文件读取首尾；中大型文件读取均匀分布的多个数据块。
     """
-    global _cache_generation, _cache_dirty
     abspath = os.path.abspath(filepath)
     if cancel_event and cancel_event.is_set():
         return ""
     try:
         initial = snapshot_file(abspath)
         file_size = initial['size']
-        profile, sample_plan = _build_partial_sample_plan(
+        _, sample_plan = _build_partial_sample_plan(
             file_size, head_bytes, tail_bytes)
         # Re-read samples too: an old sample can hide a newly matching file
         # before it ever reaches the fresh, complete comparison.
@@ -448,27 +331,12 @@ def compute_partial_hash(filepath: str, head_bytes: int = 4096,
                 return ""
         if not same_snapshot(initial, snapshot_file(abspath)):
             return ""
-        result = h.hexdigest()
-        try:
-            with _cache_lock:
-                _partial_hash_cache[abspath] = (
-                    result, initial['mtime_ns'] / 10**9, file_size,
-                    profile, initial,
-                )
-                _cache_generation += 1
-                _cache_dirty = True
-            _maybe_checkpoint_cache()
-        except OSError:
-            pass
-        return result
+        return h.hexdigest()
     except (OSError, FileChangedError):
         return ""
 
 
-# 启动时加载缓存 + 崩溃跳过列表，退出时保存
-_load_hash_cache()
 _load_skip_list()
-atexit.register(_save_hash_cache_sync)
 
 
 # ═══════════════════════════════════════════════════════
@@ -503,11 +371,11 @@ class DuplicateDialog(QDialog):
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(16)
-        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        layout.setContentsMargins(22, 18, 22, 16)
         layout.addWidget(make_header(
-            "选择要复制的文件", "为每一组，选出需要复制的文件",
-            "勾选的文件会加入复制列表，未勾选的不复制。这里只调整复制列表，不会删除原文件。"))
+            "复制文件", "选择要复制的重复文件",
+            "只复制勾选的文件。更改选择不会删除原文件。"))
 
         # ─── 顶栏 ───
         top = QHBoxLayout()
@@ -515,7 +383,7 @@ class DuplicateDialog(QDialog):
         dup_count = sum(len(g["files"]) for g in self.groups)
         group_count = len(self.groups)
         count_label = QLabel(f"{group_count} 组重复 · {dup_count} 个文件")
-        count_label.setStyleSheet("font-weight: 600; color: #172B3A;")
+        count_label.setObjectName('sectionTitle')
         top.addWidget(count_label)
 
         top.addStretch()
@@ -528,9 +396,11 @@ class DuplicateDialog(QDialog):
         top.addSpacing(10)
 
         self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.setProperty('role', 'ghost')
         top.addWidget(self.select_all_btn)
 
         self.deselect_all_btn = QPushButton("取消全选")
+        self.deselect_all_btn.setProperty('role', 'ghost')
         top.addWidget(self.deselect_all_btn)
         layout.addLayout(top)
 
@@ -555,7 +425,7 @@ class DuplicateDialog(QDialog):
         # ─── 底部按钮 ───
         btn_layout = QHBoxLayout()
         self.selection_label = QLabel()
-        self.selection_label.setStyleSheet("color: #147D70; font-size: 12px;")
+        self.selection_label.setStyleSheet("color: #087567; font-size: 13px; font-weight: 600;")
         btn_layout.addWidget(self.selection_label)
         btn_layout.addStretch()
         cancel_btn = QPushButton("取消")
@@ -587,25 +457,20 @@ class DuplicateDialog(QDialog):
             f' · 不复制 {len(self._checkboxes) - len(kept)} 个（原文件仍保留）')
 
     def _build_group_widget(self, group_idx: int, group: dict) -> QGroupBox:
-        short_hash = group["hash"][:12]
         file_count = len(group["files"])
         total_size = sum(s for _, _, s in group["files"])
-        gb = QGroupBox()
-        gb.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E3E9ED;"
-            "border-radius: 12px; margin: 0; }")
-
-        layout = QVBoxLayout(gb)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        gb, layout = _group_panel()
 
         # 操作按钮行
         op_row = QHBoxLayout()
         title = QLabel(f"重复组 {group_idx + 1:02d}")
-        title.setStyleSheet("font-weight: 600; font-size: 14px; color: #172B3A;")
+        title.setObjectName('sectionTitle')
         op_row.addWidget(title)
+        hash_label = QLabel("内容相同")
+        hash_label.setObjectName('badge')
+        op_row.addWidget(hash_label, alignment=Qt.AlignmentFlag.AlignVCenter)
         details = QLabel(f"{file_count} 个文件 · {format_size(total_size)}")
-        details.setStyleSheet("color: #748593; font-size: 12px;")
+        details.setObjectName('muted')
         op_row.addWidget(details)
         op_row.addStretch()
         first_btn = QPushButton("只复制第一个")
@@ -615,26 +480,29 @@ class DuplicateDialog(QDialog):
         op_row.addWidget(first_btn)
         op_row.addWidget(last_btn)
         layout.addLayout(op_row)
-        hash_label = QLabel("已检查内容，这组文件内容相同")
-        hash_label.setStyleSheet("font-size: 11px; color: #147D70;")
-        layout.addWidget(hash_label)
 
         # 文件列表（QCheckBox 纵向排列）
         files_layout = QVBoxLayout()
         files_layout.setSpacing(3)
 
         group_cbs: list[tuple[int, QCheckBox]] = []
+        scanned = getattr(self.parent(), 'scan_results', ())
+        album = {idx: scanned[idx][0] if 0 <= idx < len(scanned) else os.path.join(self.source_dir, rel)
+                 for idx, rel, _ in group['files']}
         for file_idx, (row_idx, rel_path, size) in enumerate(group["files"]):
             row = QFrame()
-            row.setStyleSheet("QFrame { background: #F7F9FA; border: 0; border-radius: 6px; }")
+            row.setObjectName('copyCandidate')
+            row.setStyleSheet("QFrame#copyCandidate { background: #F5F8FC; border: 0; border-radius: 7px; }")
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(12, 9, 12, 9)
+            row_layout.setContentsMargins(10, 4, 12, 4)
+            row_layout.setSpacing(10)
             cb = _FilePathCheckBox('复制此文件 · ' + rel_path)
-            cb.setToolTip(rel_path)
+            cb.setToolTip(album[row_idx])
             cb.setChecked(row_idx in self.prev_checked)
+            add_group_thumbnail(row_layout, album[row_idx], album)
             row_layout.addWidget(cb, 1)
             size_label = QLabel(format_size(size))
-            size_label.setStyleSheet("font-size: 12px; color: #748593;")
+            size_label.setObjectName('muted')
             row_layout.addWidget(size_label)
             files_layout.addWidget(row)
             group_cbs.append((row_idx, cb))
@@ -684,36 +552,161 @@ class DuplicateDialog(QDialog):
 #  后台线程 — 哈希计算
 # ═══════════════════════════════════════════════════════
 
-class HashThread(QThread):
-    """后台哈希计算线程，识别重复文件并构建分组"""
-    # stage, stage_done, stage_total, overall_percent
+class _HashWorker(QThread):
+    """Shared, bounded scheduling for the sample and full-content stages."""
     progress = pyqtSignal(str, int, int, int)
-    current_file = pyqtSignal(str)     # 当前正在处理的文件名
-    finished = pyqtSignal(set, list)   # dup_indices, groups
-    error = pyqtSignal(str)
+    current_file = pyqtSignal(str)
 
-    def __init__(self, files: list, source_dir: str):
+    def __init__(self, files):
         super().__init__()
         self.files = files
-        self.source_dir = source_dir
         self._cancelled = False
         self._paused = False
         self._pause_cond = threading.Condition()
+        self._cancel_event = threading.Event()
 
     def cancel(self):
-        self._cancelled = True
-        self.resume()
+        with self._pause_cond:
+            self._cancelled = True
+            self._cancel_event.set()
+            self._paused = False
+            self._pause_cond.notify_all()
 
     def pause(self):
-        self._paused = True
+        with self._pause_cond:
+            if self._cancelled:
+                return
+            self._paused = True
+            # Interrupt at the next chunk. No paused worker occupies a disk
+            # slot; only unfinished files need to be read again upon resume.
+            self._cancel_event.set()
 
     def resume(self):
         with self._pause_cond:
+            if self._paused and not self._cancelled:
+                self._cancel_event = threading.Event()
             self._paused = False
-            self._pause_cond.notify()
+            self._pause_cond.notify_all()
 
     def is_paused(self) -> bool:
-        return self._paused
+        with self._pause_cond:
+            return self._paused
+
+    def _pause_checkpoint(self):
+        """Only the coordinator waits. Never hold a shared disk lane while paused."""
+        if self._paused:
+            with self._pause_cond:
+                self._pause_cond.wait_for(lambda: not self._paused or self._cancelled)
+        return not self._cancelled
+
+    def _hash_checked(self, idx, function, args, cancel_event):
+        return function(self.files[idx][0], *args, cancel_event)
+
+    def _hash_stage(self, indices, partial):
+        paths = [self.files[idx][0] for idx in indices]
+        large_paths = [] if partial else [
+            self.files[idx][0] for idx in indices
+            if self.files[idx][1] >= LARGE_FILE_HASH_THRESHOLD
+        ]
+        function = compute_partial_hash if partial else compute_file_hash
+        args = (4096, 4096) if partial else ()
+        total = len(indices)
+        completed = next_item = 0
+        interrupted = []
+        pending = {}
+        with StorageAwareHashExecutor(paths, large_paths) as executor:
+            stage = ('初步检查' if partial else '比较文件内容') + ' · ' + executor.description
+            base, weight = (0, 60) if partial else (60, 40)
+            self.progress.emit(stage, 0, total, base)
+            limit = 2 * min(GLOBAL_HASH_WORKERS, executor.total_workers)
+            try:
+                while next_item < total or interrupted or pending:
+                    with self._pause_cond:
+                        self._pause_cond.wait_for(lambda: not self._paused or self._cancelled)
+                        if self._cancelled:
+                            return
+                        token = self._cancel_event
+                    while len(pending) < limit and (interrupted or next_item < total):
+                        if token.is_set():
+                            break
+                        if interrupted:
+                            idx = interrupted.pop()
+                        else:
+                            idx = indices[next_item]
+                            next_item += 1
+                        future = executor.submit(self.files[idx][0], self._hash_checked,
+                                                 idx, function, args, token)
+                        pending[future] = (idx, token)
+                    if not pending:
+                        continue
+                    done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        idx, job_token = pending.pop(future)
+                        try:
+                            digest = future.result()
+                        except Exception:
+                            digest = ''
+                        if not digest and job_token.is_set():
+                            interrupted.append(idx)
+                            continue
+                        completed += 1
+                        self.current_file.emit(os.path.abspath(self.files[idx][0]))
+                        self.progress.emit(stage, completed, total,
+                                           base + int(completed / total * weight))
+                        if digest:
+                            yield idx, digest
+            finally:
+                for future in pending:
+                    future.cancel()
+
+    def _content_groups(self, size_groups, cross_directory=False):
+        indices = [idx for members in size_groups.values() for idx in members]
+        sampled = {}
+        for idx, digest in self._hash_stage(indices, partial=True):
+            sampled.setdefault((self.files[idx][1], digest), []).append(idx)
+        if self._cancelled:
+            return {}
+        candidates = []
+        for members in sampled.values():
+            if len(members) < 2:
+                continue
+            if cross_directory:
+                roots = {os.path.normcase(os.path.normpath(self.files[idx][2]))
+                         for idx in members}
+                if len(roots) < 2:
+                    continue
+            candidates.extend(members)
+        if not candidates:
+            self.progress.emit('初步检查完成', len(indices), len(indices), 100)
+            return {}
+        groups = {}
+        for idx, digest in self._hash_stage(candidates, partial=False):
+            groups.setdefault(digest, []).append(idx)
+        return groups
+
+
+class HashThread(_HashWorker):
+    """后台哈希计算线程，识别重复文件并构建分组"""
+    finished = pyqtSignal(set, list)
+    error = pyqtSignal(str)
+
+    def __init__(self, files: list, source_dir: str, source_roots=None):
+        super().__init__(files)
+        self.source_dir = source_dir
+        self.source_roots = source_roots
+        if source_roots is not None and len(source_roots) != len(files):
+            raise ValueError('文件清单与来源目录数量不匹配。')
+        self._multiple_roots = len({os.path.normcase(os.path.normpath(root))
+                                    for root in (source_roots or [])}) > 1
+
+    def _display_path(self, idx, path):
+        root = self.source_roots[idx] if self.source_roots else self.source_dir
+        if root and not self._multiple_roots:
+            try:
+                return os.path.relpath(path, root)
+            except ValueError:
+                pass
+        return os.path.abspath(path)
 
     def run(self):
         try:
@@ -725,10 +718,6 @@ class HashThread(QThread):
 
     def _run_reserved(self):
         try:
-            lock = threading.Lock()
-            self._cancel_event = threading.Event()
-            cancelled = False
-
             # ═══════════════════════════════════════════════
             #  第 1 级：精确大小分组（成本 ≈ 0）
             # ═══════════════════════════════════════════════
@@ -745,140 +734,8 @@ class HashThread(QThread):
                 self.finished.emit(set(), [])
                 return
 
-            # ═══════════════════════════════════════════════
-            #  第 2 级：首尾部分哈希
-            # ═══════════════════════════════════════════════
-            partial_candidates: list[tuple[int, str, int, str]] = []
-            partial_tasks: dict[Future, tuple[int, str, int]] = {}
-            partial_done = 0
-            partial_total = sum(len(indices)
-                                for indices in same_size_groups.values())
-            partial_paths = [
-                self.files[idx][0]
-                for indices in same_size_groups.values()
-                for idx in indices
-            ]
-
-            with StorageAwareHashExecutor(partial_paths) as executor:
-                partial_stage = f"初步检查 · {executor.description}"
-                self.progress.emit(partial_stage, 0, partial_total, 0)
-                for indices in same_size_groups.values():
-                    for idx in indices:
-                        path = self.files[idx][0]
-                        f = executor.submit(
-                            path,
-                            compute_partial_hash, path,
-                            4096, 4096, self._cancel_event,
-                        )
-                        partial_tasks[f] = (idx, path, self.files[idx][1])
-
-                pending = set(partial_tasks.keys())
-                while pending:
-                    with self._pause_cond:
-                        while self._paused and not self._cancelled:
-                            self._pause_cond.wait()
-                    if self._cancelled:
-                        self._cancel_event.set()
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        cancelled = True
-                        break
-
-                    done_fs, pending = wait(
-                        pending, timeout=0.2,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    for f in done_fs:
-                        idx, path, size = partial_tasks[f]
-                        try:
-                            ph = f.result()
-                        except Exception:
-                            ph = ""
-                        if ph:
-                            partial_candidates.append((idx, path, size, ph))
-                        partial_done += 1
-                        self.current_file.emit(os.path.abspath(path))
-                        overall = int(partial_done / partial_total * 60)
-                        self.progress.emit(
-                            partial_stage, partial_done, partial_total, overall)
-
-            # 按 (size, partial_hash) 分组
-            partial_groups: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
-            for idx, path, size, ph in partial_candidates:
-                partial_groups.setdefault((size, ph), []).append((idx, path, size))
-
-            full_candidates: list[tuple[int, str, int]] = []
-            for key, items in partial_groups.items():
-                if len(items) >= 2:
-                    full_candidates.extend(items)
-
-            if cancelled:
-                # 部分哈希只能排除候选，不能证明文件完全相同。
-                # 取消时必须丢弃未完成的结果，避免误标重复文件。
-                self.finished.emit(set(), [])
-                return
-
-            if not full_candidates:
-                self.progress.emit(
-                    partial_stage, partial_total, partial_total, 100)
-                self.finished.emit(set(), [])
-                return
-
-            # ═══════════════════════════════════════════════
-            #  第 3 级：完整哈希
-            # ═══════════════════════════════════════════════
-            hash_map: dict[str, list[int]] = {}
-            full_done = 0
-            full_total = len(full_candidates)
-            full_paths = [path for _, path, _ in full_candidates]
-            large_full_paths = [
-                path for _, path, size in full_candidates
-                if size >= LARGE_FILE_HASH_THRESHOLD
-            ]
-
-            with StorageAwareHashExecutor(
-                    full_paths, large_full_paths) as executor:
-                full_stage = f"比较文件内容 · {executor.description}"
-                self.progress.emit(full_stage, 0, full_total, 60)
-                full_tasks: dict[Future, int] = {}
-                for idx, path, _ in full_candidates:
-                    f = executor.submit(
-                        path,
-                        compute_file_hash, path, self._cancel_event,
-                    )
-                    full_tasks[f] = idx
-
-                pending = set(full_tasks.keys())
-                while pending:
-                    with self._pause_cond:
-                        while self._paused and not self._cancelled:
-                            self._pause_cond.wait()
-                    if self._cancelled:
-                        self._cancel_event.set()
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        cancelled = True
-                        break
-
-                    done_fs, pending = wait(
-                        pending, timeout=0.2,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    for f in done_fs:
-                        idx = full_tasks[f]
-                        try:
-                            h = f.result()
-                        except Exception:
-                            h = ""
-                        if h:
-                            with lock:
-                                hash_map.setdefault(h, []).append(idx)
-                        full_done += 1
-                        self.current_file.emit(os.path.abspath(
-                            self.files[idx][0]))
-                        overall = 60 + int(full_done / full_total * 40)
-                        self.progress.emit(
-                            full_stage, full_done, full_total, overall)
-
-            if cancelled:
+            hash_map = self._content_groups(same_size_groups)
+            if self._cancelled:
                 self.finished.emit(set(), [])
                 return
 
@@ -890,26 +747,6 @@ class HashThread(QThread):
         except Exception as e:
             self.error.emit(str(e))
 
-    def _build_groups_from_partial(self, partial_groups, partial_candidates):
-        """从部分哈希构建临时的重复分组（取消时使用）"""
-        groups = []
-        dup_indices: set[int] = set()
-        for (size, ph), items in partial_groups.items():
-            if len(items) < 2:
-                continue
-            group_files = []
-            for idx, path, sz in items:
-                rel_path = os.path.relpath(path, self.source_dir)
-                group_files.append((idx, rel_path, sz))
-            for idx, _, _ in items[1:]:
-                dup_indices.add(idx)
-            groups.append({
-                "hash": f"partial:{ph[:12]}",
-                "files": sorted(group_files, key=lambda x: x[1]),
-            })
-        groups.sort(key=lambda g: sum(s for _, _, s in g["files"]), reverse=True)
-        return groups, dup_indices
-
     def _build_groups_from_full(self, hash_map):
         """从完整哈希构建重复分组"""
         groups = []
@@ -920,7 +757,7 @@ class HashThread(QThread):
             group_files = []
             for idx in indices:
                 path, size = self.files[idx]
-                rel_path = os.path.relpath(path, self.source_dir)
+                rel_path = self._display_path(idx, path)
                 group_files.append((idx, rel_path, size))
             for idx in indices[1:]:
                 dup_indices.add(idx)
@@ -1079,11 +916,8 @@ class MultiDirScanThread(QThread):
             self.finished.emit(results)
 
 
-class MultiDirHashThread(QThread):
+class MultiDirHashThread(_HashWorker):
     """后台哈希计算线程 — 多目录模式，支持全目录/仅跨目录两种对比模式"""
-    # stage, stage_done, stage_total, overall_percent
-    progress = pyqtSignal(str, int, int, int)
-    current_file = pyqtSignal(str)     # 当前正在处理的文件名
     finished = pyqtSignal(list)  # groups
     error = pyqtSignal(str)
 
@@ -1093,29 +927,22 @@ class MultiDirHashThread(QThread):
         files: list of (path, size, source_dir) 3-tuples
         mode: 0 = 全目录对比, 1 = 仅跨目录对比
         size_only_threshold_bytes: > 0 时，严格大于阈值的同大小文件
-            直接视为重复，不读取内容。
+            列为疑似重复，移动或删除前核对完整内容。
         """
-        super().__init__()
-        self.files = files
+        super().__init__(files)
         self.mode = mode
         self.size_only_threshold_bytes = max(
             0, int(size_only_threshold_bytes))
-        self._cancelled = False
         self.file_snapshots = file_snapshots
         self.failures = []
         self.failure_message = ''
         self._failed_paths = set()
         self._failure_lock = threading.Lock()
-        self._cancel_event = threading.Event()
         self._groups_result = []
 
     @property
     def cancelled(self):
         return self._cancelled
-
-    def cancel(self):
-        self._cancelled = True
-        self._cancel_event.set()
 
     @staticmethod
     def _spans_multiple_source_dirs(source_dirs) -> bool:
@@ -1154,13 +981,13 @@ class MultiDirHashThread(QThread):
             self._hash_failure(path, error)
             return False
 
-    def _hash_checked(self, idx, function, *args):
+    def _hash_checked(self, idx, function, args, cancel_event):
         path = self.files[idx][0]
-        if self._cancelled or not self._validate_candidate(idx):
+        if cancel_event.is_set() or not self._validate_candidate(idx):
             return ''
         try:
-            value = function(path, *args)
-            if self._cancelled:
+            value = function(path, *args, cancel_event)
+            if cancel_event.is_set():
                 return ''
             if not self._validate_candidate(idx):
                 return ''
@@ -1173,12 +1000,13 @@ class MultiDirHashThread(QThread):
             return ''
 
     def _finish_groups(self, groups):
-        if self._cancelled:
+        if not self._pause_checkpoint():
             self._groups_result = []
             return
         verified = []
         for group in groups:
-            members = [item for item in group['files'] if self._validate_candidate(item[0])]
+            members = [item for item in group['files']
+                       if self._pause_checkpoint() and self._validate_candidate(item[0])]
             if len(members) < 2:
                 continue
             source_dirs = {os.path.normcase(os.path.normpath(item[3])) for item in members}
@@ -1186,7 +1014,7 @@ class MultiDirHashThread(QThread):
                 continue
             verified.append(dict(group, files=members, cross_dir=len(source_dirs) >= 2,
                                  dir_count=len(source_dirs)))
-        self._groups_result = verified
+        self._groups_result = verified if self._pause_checkpoint() else []
 
     def run(self):
         reservation = None
@@ -1206,14 +1034,13 @@ class MultiDirHashThread(QThread):
 
     def _run_hash(self):
         try:
-            lock = threading.Lock()
-            cancelled = False
-
             # ═══════════════════════════════════════════════
             #  第 1 级：精确大小分组
             # ═══════════════════════════════════════════════
             size_map: dict[int, list[int]] = {}
             for idx, (_, size, _) in enumerate(self.files):
+                if not self._pause_checkpoint():
+                    return
                 size_map.setdefault(size, []).append(idx)
 
             same_size_groups = {
@@ -1225,7 +1052,8 @@ class MultiDirHashThread(QThread):
             }
             # Strict mode reuses the original scan identity. Invalid members
             # cannot remain in size-only groups or reach either hashing stage.
-            same_size_groups = {size: [idx for idx in indices if self._validate_candidate(idx)]
+            same_size_groups = {size: [idx for idx in indices
+                                       if self._pause_checkpoint() and self._validate_candidate(idx)]
                                 for size, indices in same_size_groups.items()}
             same_size_groups = {size: indices for size, indices in same_size_groups.items()
                                 if len(indices) >= 2 and (self.mode != 1 or
@@ -1251,136 +1079,8 @@ class MultiDirHashThread(QThread):
                 self._finish_groups(direct_groups)
                 return
 
-            # ═══════════════════════════════════════════════
-            #  第 2 级：首尾部分哈希
-            # ═══════════════════════════════════════════════
-            partial_candidates: list[tuple[int, str, int, str, str]] = []
-            partial_tasks: dict[Future, tuple[int, str, int, str]] = {}
-            partial_done = 0
-            partial_total = sum(len(indices)
-                                for indices in same_size_groups.values())
-            partial_paths = [
-                self.files[idx][0]
-                for indices in same_size_groups.values()
-                for idx in indices
-            ]
-
-            with StorageAwareHashExecutor(partial_paths) as executor:
-                partial_stage = f"初步检查 · {executor.description}"
-                self.progress.emit(partial_stage, 0, partial_total, 0)
-                for indices in same_size_groups.values():
-                    for idx in indices:
-                        path, size, src_dir = self.files[idx]
-                        f = executor.submit(
-                            path,
-                            self._hash_checked, idx, compute_partial_hash,
-                            4096, 4096, self._cancel_event,
-                        )
-                        partial_tasks[f] = (idx, path, size, src_dir)
-
-                pending = set(partial_tasks.keys())
-                while pending:
-                    if self._cancelled:
-                        self._cancel_event.set()
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        cancelled = True
-                        break
-
-                    done_fs, pending = wait(
-                        pending, timeout=0.2,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    for f in done_fs:
-                        idx, path, size, src_dir = partial_tasks[f]
-                        try:
-                            ph = f.result()
-                        except Exception:
-                            ph = ""
-                        if ph:
-                            partial_candidates.append((idx, path, size, src_dir, ph))
-                        partial_done += 1
-                        self.current_file.emit(os.path.abspath(path))
-                        overall = int(partial_done / partial_total * 60)
-                        self.progress.emit(
-                            partial_stage, partial_done, partial_total, overall)
-
-            # 按 (size, partial_hash) 分组
-            partial_groups: dict[tuple[int, str], list[tuple[int, str, int, str]]] = {}
-            for idx, path, size, src_dir, ph in partial_candidates:
-                partial_groups.setdefault((size, ph), []).append((idx, path, size, src_dir))
-
-            full_candidates: list[tuple[int, str, int, str]] = []
-            for key, items in partial_groups.items():
-                if (len(items) >= 2
-                        and (self.mode != 1
-                             or self._spans_multiple_source_dirs(
-                                 item[3] for item in items))):
-                    full_candidates.extend(items)
-
-            if cancelled:
-                # 取消时不将首尾部分哈希当作重复证据。
-                self._finish_groups([])
-                return
-
-            if not full_candidates:
-                self.progress.emit(
-                    partial_stage, partial_total, partial_total, 100)
-                self._finish_groups(direct_groups)
-                return
-
-            # ═══════════════════════════════════════════════
-            #  第 3 级：完整哈希
-            # ═══════════════════════════════════════════════
-            hash_map: dict[str, list[int]] = {}
-            full_done = 0
-            full_total = len(full_candidates)
-            full_paths = [path for _, path, _, _ in full_candidates]
-            large_full_paths = [
-                path for _, path, size, _ in full_candidates
-                if size >= LARGE_FILE_HASH_THRESHOLD
-            ]
-
-            with StorageAwareHashExecutor(
-                    full_paths, large_full_paths) as executor:
-                full_stage = f"比较文件内容 · {executor.description}"
-                self.progress.emit(full_stage, 0, full_total, 60)
-                full_tasks: dict[Future, int] = {}
-                for idx, path, _, _ in full_candidates:
-                    f = executor.submit(
-                        path,
-                        self._hash_checked, idx, compute_file_hash, self._cancel_event,
-                    )
-                    full_tasks[f] = idx
-
-                pending = set(full_tasks.keys())
-                while pending:
-                    if self._cancelled:
-                        self._cancel_event.set()
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        cancelled = True
-                        break
-
-                    done_fs, pending = wait(
-                        pending, timeout=0.2,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    for f in done_fs:
-                        idx = full_tasks[f]
-                        try:
-                            h = f.result()
-                        except Exception:
-                            h = ""
-                        if h:
-                            with lock:
-                                hash_map.setdefault(h, []).append(idx)
-                        full_done += 1
-                        self.current_file.emit(os.path.abspath(
-                            self.files[idx][0]))
-                        overall = 60 + int(full_done / full_total * 40)
-                        self.progress.emit(
-                            full_stage, full_done, full_total, overall)
-
-            if cancelled:
+            hash_map = self._content_groups(same_size_groups, cross_directory=self.mode == 1)
+            if self._cancelled:
                 self._finish_groups([])
                 return
 
@@ -1396,29 +1096,6 @@ class MultiDirHashThread(QThread):
         except Exception as e:
             self.failure_message = str(e)
             self.error.emit(str(e))
-
-    def _build_multi_groups_from_partial(self, partial_groups):
-        """从部分哈希构建临时的重复分组（取消时使用）"""
-        groups = []
-        for (size, ph), items in partial_groups.items():
-            if len(items) < 2:
-                continue
-            group_files = []
-            source_dirs_in_group: set[str] = set()
-            for idx, path, sz, src_dir in items:
-                rel_path = os.path.relpath(path, src_dir)
-                group_files.append((idx, rel_path, sz, src_dir))
-                source_dirs_in_group.add(src_dir)
-            if self.mode == 1 and len(source_dirs_in_group) < 2:
-                continue
-            groups.append({
-                "hash": f"partial:{ph[:12]}",
-                "files": sorted(group_files, key=lambda x: x[1]),
-                "cross_dir": len(source_dirs_in_group) >= 2,
-                "dir_count": len(source_dirs_in_group),
-            })
-        groups.sort(key=lambda g: sum(s for _, _, s, _ in g["files"]), reverse=True)
-        return groups
 
     def _build_multi_groups_from_size(self, size_groups):
         """Build explicitly opted-in groups matched only by exact size."""
@@ -1541,6 +1218,7 @@ class DeleteThread(QThread):
                     self.cancelled = True
                     self._record(path, size, source_dir, '未处理', '用户取消，尚未执行')
                     continue
+                attempted_recycle = False
                 try:
                     # 标准化路径分隔符，避免混合斜杠导致 E_INVALIDARG
                     clean_path = os.path.normpath(path)
@@ -1553,7 +1231,9 @@ class DeleteThread(QThread):
                         self._record(path, size, source_dir, '未处理', '用户取消，尚未执行')
                         self.progress.emit(i + 1, total)
                         continue
+                    attempted_recycle = True
                     send2trash.send2trash(clean_path)
+                    attempted_recycle = False
                     success += 1
                     self._record(path, size, source_dir, '成功', '已移到回收站')
                     self.current_file.emit(os.path.basename(path))
@@ -1564,7 +1244,11 @@ class DeleteThread(QThread):
                                      '用户取消，回收站操作未成功确认，未执行永久删除')
                         self.progress.emit(i + 1, total)
                         continue
-                    if isinstance(e1, FileChangedError):
+                    if isinstance(e1, SuspectedDuplicateMismatch):
+                        self._record(path, size, source_dir, '跳过', str(e1))
+                        self.progress.emit(i + 1, total)
+                        continue
+                    if not attempted_recycle or isinstance(e1, FileChangedError):
                         fail += 1
                         self._record(path, size, source_dir, '失败', str(e1))
                         self.progress.emit(i + 1, total)
@@ -1586,6 +1270,8 @@ class DeleteThread(QThread):
                             success += 1
                             self._record(path, size, source_dir, '成功', '已永久删除')
                             self.current_file.emit(os.path.basename(path) + " (永久)")
+                        except SuspectedDuplicateMismatch as mismatch:
+                            self._record(path, size, source_dir, '跳过', str(mismatch))
                         except Exception as e2:
                             fail += 0 if self._cancelled else 1
                             self._record(path, size, source_dir,
@@ -1735,6 +1421,8 @@ class MoveThread(QThread):
                     success += 1
                     self._record(src_path, dest_path, size, src_dir, '成功', '已移动')
                     self.current_file.emit(os.path.basename(src_path))
+                except SuspectedDuplicateMismatch as mismatch:
+                    self._record(src_path, dest_path, size, src_dir, '跳过', str(mismatch))
                 except Exception as exc:
                     fail += 0 if self._cancelled else 1
                     self._record(src_path, dest_path, size, src_dir,
@@ -1779,6 +1467,8 @@ class MultiDirDedupWindow(QMainWindow):
         MultiDirDedupWindow._window_serial += 1
         self._window_number = MultiDirDedupWindow._window_serial
         self.setWindowTitle(f'重复文件比对 · 窗口 {self._window_number}')
+        from task_center import track
+        track(self, '查找重复文件')
         self.setMinimumSize(1060, 780)
         self.resize(1180, 900)
 
@@ -1793,10 +1483,12 @@ class MultiDirDedupWindow(QMainWindow):
 
         self._checkboxes: list[tuple[int, QCheckBox]] = []
         self._row_size_map: dict[int, int] = {}  # row_idx → size, 避免 _update_selection_label 嵌套遍历
+        self._suspected_rows = set()
         self._batch_updating = False  # 批量操作期间跳过 _update_selection_label
         self._row_file_map = {}
         self._row_widgets = {}
         self._group_widgets = {}
+        self._active_rows_by_path = None
         self.last_operation_results = []
         self._last_operation = ''
         self._last_operation_history_error = ''
@@ -1914,24 +1606,22 @@ class MultiDirDedupWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(24, 20, 24, 16)
+        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(22, 16, 22, 14)
 
         heading = QHBoxLayout()
         heading.addWidget(make_header(
-            "重复文件检查", "让重复文件，一目了然",
-            "检查多个文件夹中的重复文件。勾选要移动或删除的文件，未勾选的文件会保留。"), 1)
+            "文件整理", "查找重复文件",
+            "添加文件夹并扫描，在结果中勾选要移动或删除的文件。每组至少保留一份。"), 1)
+        window_id = QLabel(f"窗口 {self._window_number}")
+        window_id.setObjectName('badge')
+        heading.addWidget(window_id, alignment=Qt.AlignmentFlag.AlignVCenter)
         main_layout.addLayout(heading)
 
         def section():
-            frame = QFrame()
-            frame.setObjectName("dedupSection")
-            frame.setStyleSheet(
-                "QFrame#dedupSection { background: #FFFFFF; border: 1px solid #E3E9ED;"
-                "border-radius: 12px; }")
-            inner = QVBoxLayout(frame)
-            inner.setContentsMargins(16, 12, 16, 12)
-            inner.setSpacing(9)
+            frame, inner = card('')
+            inner.setContentsMargins(15, 10, 15, 11)
+            inner.setSpacing(7)
             return frame, inner
 
         # 目录配置并排展示，将主要空间留给扫描结果。
@@ -1940,48 +1630,58 @@ class MultiDirDedupWindow(QMainWindow):
         dir_group, dir_layout = section()
         source_top = QHBoxLayout()
         source_top.setSpacing(6)
-        source_title = QLabel("待检查文件夹")
-        source_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #172B3A;")
-        source_top.addWidget(source_title)
+        _scope_heading(source_top, "检查范围", "folder", "#087F72")
         source_top.addStretch()
         self.add_dir_btn = QPushButton("添加文件夹")
-        self.add_dir_btn.setIcon(icon("plus", "#147D70", 16))
-        self.remove_dir_btn = QPushButton("移除选中")
+        self.add_dir_btn.setIcon(icon("plus", "#087F72", 16))
+        self.remove_dir_btn = QPushButton("移除")
         self.clear_dirs_btn = QPushButton("清空")
         self.remove_dir_btn.setToolTip('从本次检查范围中移除选中的文件夹，不会删除文件。')
         self.clear_dirs_btn.setToolTip('清空文件夹列表，不会删除文件。')
-        for button in (self.add_dir_btn, self.remove_dir_btn, self.clear_dirs_btn):
-            button.setMinimumHeight(30)
+        for button in (self.remove_dir_btn, self.clear_dirs_btn):
+            button.setProperty('role', 'ghost')
             source_top.addWidget(button)
+        source_top.addWidget(self.add_dir_btn)
         dir_layout.addLayout(source_top)
         self.src_list = QListWidget()
-        self.src_list.setFixedHeight(70)
         self.src_list.setToolTip("要检查的文件夹，可拖动调整顺序")
         self.src_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         dir_layout.addWidget(self.src_list)
-        attach_empty_state(self.src_list, "添加要检查的文件夹", "可添加多个文件夹，拖动可调整顺序", "folder")
+        attach_empty_state(self.src_list, "可添加多个文件夹，拖动可调整顺序", "", "folder")
         directories.addWidget(dir_group, 1)
 
         exclude_group, exclude_layout = section()
         exclude_top = QHBoxLayout()
         exclude_top.setSpacing(6)
-        exclude_title = QLabel("跳过这些文件夹")
-        exclude_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #172B3A;")
-        exclude_top.addWidget(exclude_title)
+        _scope_heading(exclude_top, "排除文件夹", "shield", "#3468C5")
+        optional = QLabel("可选")
+        optional.setObjectName('muted')
+        exclude_top.addWidget(optional)
         exclude_top.addStretch()
-        self.exclude_add_btn = QPushButton("添加")
-        self.exclude_add_btn.setIcon(icon("plus", "#147D70", 16))
+        self.exclude_add_btn = QPushButton("添加文件夹")
+        self.exclude_add_btn.setIcon(icon("plus", "#3468C5", 16))
         self.exclude_remove_btn = QPushButton("移除")
         self.exclude_clear_btn = QPushButton("清空")
-        for button in (self.exclude_add_btn, self.exclude_remove_btn, self.exclude_clear_btn):
-            button.setMinimumHeight(30)
+        self.exclude_remove_btn.setToolTip('从排除列表移除选中的文件夹，不会删除任何文件。')
+        self.exclude_clear_btn.setToolTip('清空排除列表，下次扫描时不再排除这些文件夹。')
+        for button in (self.exclude_remove_btn, self.exclude_clear_btn):
+            button.setProperty('role', 'ghost')
             exclude_top.addWidget(button)
+        exclude_top.addWidget(self.exclude_add_btn)
         exclude_layout.addLayout(exclude_top)
         self.exclude_list = QListWidget()
-        self.exclude_list.setFixedHeight(70)
         self.exclude_list.setToolTip("这些文件夹及其子文件夹中的文件不会参与检查")
         exclude_layout.addWidget(self.exclude_list)
-        attach_empty_state(self.exclude_list, "添加不需要检查的文件夹", "其中的文件及子文件夹会被跳过", "shield")
+        attach_empty_state(self.exclude_list, "跳过这些文件夹及其子文件夹", "", "shield")
+        for view in (self.src_list, self.exclude_list):
+            view.setFixedHeight(64)
+            view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.setStyleSheet(
+                'QListWidget { background: #F7F9FC; border: 1px solid #DFE7F0; border-radius: 8px; }'
+                'QListWidget::item { padding: 5px 10px; }'
+                'QWidget#emptyState { background: #F7F9FC; }'
+                'QLabel#emptyTitle { color: #586D82; font-size: 12px; font-weight: 400; }')
         directories.addWidget(exclude_group, 1)
         main_layout.addLayout(directories)
 
@@ -1989,10 +1689,10 @@ class MultiDirDedupWindow(QMainWindow):
         filter_group, filter_group_layout = section()
         filter_layout = QHBoxLayout()
         filter_layout.setSpacing(8)
-        filter_title = QLabel("扫描设置")
-        filter_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #172B3A;")
+        filter_title = QLabel("文件大小")
+        filter_title.setObjectName('sectionTitle')
         filter_layout.addWidget(filter_title)
-        filter_layout.addSpacing(12)
+        filter_layout.addSpacing(6)
         filter_layout.addWidget(QLabel("最小"))
         self.min_spin = QLineEdit()
         self.min_spin.setPlaceholderText("0")
@@ -2001,7 +1701,7 @@ class MultiDirDedupWindow(QMainWindow):
         self.min_unit = QComboBox()
         self.min_unit.addItems(SIZE_UNITS)
         self.min_unit.setCurrentText("MB")
-        self.min_unit.setFixedWidth(74)
+        self.min_unit.setFixedWidth(86)
         filter_layout.addWidget(self.min_unit)
         separator = QLabel("—")
         separator.setStyleSheet("color: #9AA7B0;")
@@ -2014,20 +1714,23 @@ class MultiDirDedupWindow(QMainWindow):
         self.max_unit = QComboBox()
         self.max_unit.addItems(SIZE_UNITS)
         self.max_unit.setCurrentText("GB")
-        self.max_unit.setFixedWidth(74)
+        self.max_unit.setFixedWidth(86)
         filter_layout.addWidget(self.max_unit)
         filter_layout.addSpacing(12)
+        mode_title = QLabel('比较范围')
+        mode_title.setObjectName('sectionTitle')
+        filter_layout.addWidget(mode_title)
         self.compare_mode = QComboBox()
         self.compare_mode.addItems(["比较所有文件", "仅比较不同文件夹"])
-        self.compare_mode.setMinimumWidth(140)
+        self.compare_mode.setMinimumWidth(166)
         self.compare_mode.setToolTip(
             "比较所有文件：同时查找同一文件夹内和不同文件夹间的重复文件。\n"
             "仅比较不同文件夹：只查找来自不同已选文件夹的重复文件，不检查同一已选文件夹内的重复。")
         filter_layout.addWidget(self.compare_mode)
         filter_layout.addStretch()
         self.scan_btn = QPushButton("开始扫描重复文件")
-        self.scan_btn.setIcon(icon("search", "#FFFFFF"))
-        self.scan_btn.setMinimumWidth(178)
+        self.scan_btn.setIcon(icon("search", "#FFFFFF", 17))
+        self.scan_btn.setMinimumWidth(164)
         self.scan_btn.setProperty("role", "primary")
         filter_layout.addWidget(self.scan_btn)
         filter_group_layout.addLayout(filter_layout)
@@ -2036,8 +1739,8 @@ class MultiDirDedupWindow(QMainWindow):
         size_only_row.setSpacing(8)
         self.size_only_large_cb = QCheckBox("大文件仅比较大小")
         self.size_only_large_cb.setToolTip(
-            "超过下方大小的文件，只比较大小，不检查内容。"
-            "大小相同不代表内容相同，删除或移动前请自行确认。")
+            "超过设定大小的文件在扫描时只按大小分组。大小相同的文件列为疑似重复，"
+            "请手动勾选要处理的文件。移动或删除前会自动核对完整内容。")
         size_only_row.addWidget(self.size_only_large_cb)
         size_only_row.addWidget(QLabel("大于"))
         self.size_only_threshold_spin = QDoubleSpinBox()
@@ -2049,13 +1752,15 @@ class MultiDirDedupWindow(QMainWindow):
         self.size_only_threshold_spin.setFixedWidth(104)
         self.size_only_threshold_spin.setEnabled(False)
         size_only_row.addWidget(self.size_only_threshold_spin)
-        warning = QLabel("未检查内容，大小相同的文件也可能不同")
-        warning.setStyleSheet("font-size: 11px; color: #A87524;")
-        warning.setToolTip(
-            "此项可以减少读取大文件的时间，但结果只能说明大小相同。"
-            "删除或移动前请确认文件内容。")
-        size_only_row.addWidget(warning)
-        size_only_row.addStretch()
+        warning = QLabel("仅按大小匹配的文件列为疑似重复，批量勾选会跳过。手动处理前会核对完整内容。")
+        warning.setObjectName('muted')
+        warning.setWordWrap(True)
+        self.size_only_large_cb.toggled.connect(lambda enabled: warning.setStyleSheet(
+            "color: #8D570B; background: #FFF5DF; border-radius: 6px; padding: 5px 8px;"
+            if enabled else ''))
+        warning.setToolTip(self.size_only_large_cb.toolTip())
+        size_only_row.addSpacing(8)
+        size_only_row.addWidget(warning, 1)
         filter_group_layout.addLayout(size_only_row)
         main_layout.addWidget(filter_group)
 
@@ -2068,12 +1773,18 @@ class MultiDirDedupWindow(QMainWindow):
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         progress_row.addWidget(self.progress_bar, 1)
+        self.pause_btn = QPushButton("暂停")
+        self.pause_btn.setToolTip("暂停文件内容检查。继续时会重新读取尚未检查完整的文件。")
+        self.pause_btn.hide()
+        progress_row.addWidget(self.pause_btn)
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.setVisible(False)
         progress_row.addWidget(self.cancel_btn)
         activity_layout.addLayout(progress_row)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("font-size: 11px; color: #147D70;")
+        self.status_label.setStyleSheet("font-size: 12px; color: #087567;")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setMaximumHeight(36)
         self.status_label.setWordWrap(True)
         self.status_label.setTextInteractionFlags(
@@ -2085,30 +1796,34 @@ class MultiDirDedupWindow(QMainWindow):
         # 批量选择工具与结果区域。
         summary_row = QHBoxLayout()
         summary_row.setSpacing(7)
+        result_info = QVBoxLayout()
+        result_info.setSpacing(3)
         result_title = QLabel("检查结果")
-        result_title.setStyleSheet("font-size: 15px; font-weight: 600; color: #172B3A;")
-        summary_row.addWidget(result_title)
-        summary_row.addStretch()
+        result_title.setObjectName('sectionTitle')
+        result_info.addWidget(result_title)
+        self.summary_label = QLabel("尚未扫描")
+        self.summary_label.setObjectName('muted')
+        self.summary_label.setWordWrap(True)
+        result_info.addWidget(self.summary_label)
+        summary_row.addLayout(result_info, 1)
         self.keep_first_all_btn = QPushButton("每组保留首个")
         self.keep_last_all_btn = QPushButton("每组保留末个")
-        self.keep_first_all_btn.setToolTip('每组保留列表中的第一个文件，勾选其余文件用于移动或删除。')
-        self.keep_last_all_btn.setToolTip('每组保留列表中的最后一个文件，勾选其余文件用于移动或删除。')
+        self.keep_first_all_btn.setToolTip('仅处理已确认重复的组。每组保留第一个文件，勾选其余文件。')
+        self.keep_last_all_btn.setToolTip('仅处理已确认重复的组。每组保留最后一个文件，勾选其余文件。')
         self.select_all_btn = QPushButton("全选")
         self.deselect_all_btn = QPushButton("取消全选")
         self.invert_select_btn = QPushButton("反选")
-        self.select_all_btn.setToolTip('勾选所有文件。移动或删除前，每组必须至少取消勾选一个文件用于保留。')
+        self.select_all_btn.setToolTip('勾选所有已确认重复的文件。移动或删除前，每组必须至少保留一个文件。')
         self.deselect_all_btn.setToolTip('取消所有勾选，保留全部文件。')
-        self.invert_select_btn.setToolTip('勾选的文件改为保留，未勾选的文件改为待移动或删除。')
+        self.invert_select_btn.setToolTip('仅对已确认重复的文件反选。疑似重复的文件会取消勾选。')
+        for button in (self.select_all_btn, self.deselect_all_btn, self.invert_select_btn):
+            button.setProperty('role', 'ghost')
         for button in (self.keep_first_all_btn, self.keep_last_all_btn,
                        self.select_all_btn, self.deselect_all_btn, self.invert_select_btn):
             button.setEnabled(False)
-            button.setMinimumHeight(30)
+            button.setStyleSheet('padding: 5px 9px;')
             summary_row.addWidget(button)
         main_layout.addLayout(summary_row)
-        self.summary_label = QLabel("尚未扫描")
-        self.summary_label.setStyleSheet("font-size: 12px; color: #748593;")
-        self.summary_label.setWordWrap(True)
-        main_layout.addWidget(self.summary_label)
 
         self.dir_actions_widget = QWidget()
         self.dir_actions_layout = QHBoxLayout(self.dir_actions_widget)
@@ -2120,7 +1835,7 @@ class MultiDirDedupWindow(QMainWindow):
         self._dir_actions_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._dir_actions_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._dir_actions_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._dir_actions_scroll.setFixedHeight(48)
+        self._dir_actions_scroll.setFixedHeight(46)
         self._dir_actions_scroll.setWidget(self.dir_actions_widget)
         self._dir_actions_scroll.setVisible(False)
         main_layout.addWidget(self._dir_actions_scroll)
@@ -2131,24 +1846,25 @@ class MultiDirDedupWindow(QMainWindow):
         self.scroll_content = QWidget()
         self.scroll_content.setStyleSheet("background: transparent;")
         self.groups_layout = QVBoxLayout(self.scroll_content)
-        self.groups_layout.setContentsMargins(0, 0, 4, 0)
-        self.groups_layout.setSpacing(12)
-        empty = QFrame()
+        self.groups_layout.setContentsMargins(0, 0, 2, 0)
+        self.groups_layout.setSpacing(9)
+        self._empty_panel = empty = QFrame()
+        empty.setObjectName('dedupEmpty')
         empty.setStyleSheet(
-            "QFrame { background: #FFFFFF; border: 1px dashed #D5DFE5; border-radius: 12px; }")
+            "QFrame#dedupEmpty { background: #FFFFFF; border: 1px solid #DCE5EE; border-radius: 12px; }")
         empty_layout = QVBoxLayout(empty)
         empty_layout.setContentsMargins(24, 22, 24, 22)
         empty_layout.setSpacing(6)
         empty_layout.addStretch()
-        empty_icon = QLabel()
-        empty_icon.setPixmap(icon("layers", "#A8BBB8", 34).pixmap(34, 34))
-        empty_icon.setStyleSheet("border: 0;")
+        self._empty_icon = empty_icon = QLabel()
+        empty_icon.setPixmap(icon("layers", "#087F72", 26).pixmap(26, 26))
+        empty_icon.setStyleSheet("padding: 12px; background: #E5F5F2; border-radius: 15px;")
         empty_layout.addWidget(empty_icon, 0, Qt.AlignmentFlag.AlignCenter)
-        empty_title = QLabel("重复文件，将在这里按组呈现")
-        empty_title.setStyleSheet("border: 0; color: #526579; font-size: 14px; font-weight: 600;")
+        self._empty_title = empty_title = QLabel("扫描后，在这里查看重复文件")
+        empty_title.setObjectName('emptyTitle')
         empty_layout.addWidget(empty_title, 0, Qt.AlignmentFlag.AlignCenter)
-        empty_desc = QLabel("添加文件夹后开始扫描 · 默认保留全部文件，由你勾选要处理的文件")
-        empty_desc.setStyleSheet("border: 0; color: #8A9AA6; font-size: 12px;")
+        self._empty_desc = empty_desc = QLabel("内容相同的文件会放在一组，默认全部保留。")
+        empty_desc.setObjectName('muted')
         empty_layout.addWidget(empty_desc, 0, Qt.AlignmentFlag.AlignCenter)
         empty_layout.addStretch()
         self.groups_layout.addWidget(empty, 1)
@@ -2158,46 +1874,49 @@ class MultiDirDedupWindow(QMainWindow):
         # 所有文件操作集中在同一卡片中。
         operation_group, operation_layout = section()
         bottom = QHBoxLayout()
-        bottom.setSpacing(10)
-        self.selection_label = QLabel("已勾选 0 个文件 · 0 B")
-        self.selection_label.setStyleSheet("font-weight: 600; color: #172B3A;")
-        bottom.addWidget(self.selection_label)
-        note = QLabel("勾选：移动或删除　未勾选：保留")
-        note.setStyleSheet("font-size: 11px; color: #8A9AA6;")
-        bottom.addWidget(note)
-        bottom.addStretch()
+        bottom.setSpacing(8)
+        selection = QVBoxLayout()
+        selection.setSpacing(3)
+        self.selection_label = QLabel("已选 0 个文件 · 0 B")
+        self.selection_label.setObjectName('sectionTitle')
+        self.selection_label.setWordWrap(True)
+        selection.addWidget(self.selection_label)
+        note = QLabel("仅处理已勾选文件")
+        note.setObjectName('muted')
+        selection.addWidget(note)
+        bottom.addLayout(selection, 5)
         self.results_btn = QPushButton('查看上次结果')
+        self.results_btn.setProperty('role', 'ghost')
         self.results_btn.setEnabled(False)
         self.results_btn.clicked.connect(self._show_operation_results)
         bottom.addWidget(self.results_btn)
-        self.delete_btn = QPushButton("将勾选文件移到回收站")
-        self.delete_btn.setIcon(icon("trash", "#BF514F"))
+        self.delete_btn = QPushButton("移至回收站")
+        self.delete_btn.setIcon(icon("trash", "#B34B3F", 16))
         self.delete_btn.setProperty("role", "danger")
         self.delete_btn.setEnabled(False)
-        bottom.addWidget(self.delete_btn)
-        operation_layout.addLayout(bottom)
-
-        move_layout = QHBoxLayout()
-        move_layout.setSpacing(8)
-        move_layout.addWidget(QLabel("移动至"))
-        self.move_dest_edit = QLineEdit()
-        self.move_dest_edit.setPlaceholderText("选择移动到的目标文件夹…")
+        self.move_dest_edit = PathLineEdit()
+        self.move_dest_edit.setPlaceholderText("选择移动到的文件夹…")
         self.move_dest_edit.setReadOnly(True)
-        move_layout.addWidget(self.move_dest_edit, 1)
-        self.move_dest_btn = QPushButton("选择文件夹")
-        self.move_dest_btn.setIcon(icon("folder"))
-        move_layout.addWidget(self.move_dest_btn)
+        self.move_dest_edit.setMinimumWidth(176)
+        bottom.addWidget(self.move_dest_edit, 4)
+        self.move_dest_btn = QPushButton("选择")
+        self.move_dest_btn.setIcon(icon("folder", "#586D82", 16))
+        self.move_dest_btn.setToolTip('选择移动后的保存位置')
+        bottom.addWidget(self.move_dest_btn)
         self.move_btn = QPushButton("移动勾选文件")
         self.move_btn.setIcon(icon("arrow_right", "#FFFFFF"))
         self.move_btn.setProperty("role", "primary")
         self.move_btn.setEnabled(False)
-        move_layout.addWidget(self.move_btn)
-        operation_layout.addLayout(move_layout)
+        bottom.addWidget(self.move_btn)
+        bottom.addSpacing(10)
+        bottom.addWidget(self.delete_btn)
+        operation_layout.addLayout(bottom)
         main_layout.addWidget(operation_group)
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("请添加要检查的文件夹，然后开始扫描")
+        self.add_dir_btn.setFocus()
 
     # ── 信号连接 ─────────────────────────────────
 
@@ -2206,6 +1925,7 @@ class MultiDirDedupWindow(QMainWindow):
         self.remove_dir_btn.clicked.connect(self._remove_source_dir)
         self.clear_dirs_btn.clicked.connect(self._clear_all_dirs)
         self.scan_btn.clicked.connect(self._start_scan)
+        self.pause_btn.clicked.connect(self._toggle_pause)
         self.cancel_btn.clicked.connect(self._cancel_operation)
         self.select_all_btn.clicked.connect(lambda: self._set_all_check(True))
         self.deselect_all_btn.clicked.connect(lambda: self._set_all_check(False))
@@ -2240,8 +1960,7 @@ class MultiDirDedupWindow(QMainWindow):
         remember_directory(path)
         if os.path.normcase(path) in existing:
             return
-        label = os.path.basename(path) or path.replace(":", "")
-        item = QListWidgetItem(label)
+        item = QListWidgetItem(icon('folder', '#087F72', 16), path)
         item.setToolTip(path)
         self.src_list.addItem(item)
 
@@ -2278,8 +1997,7 @@ class MultiDirDedupWindow(QMainWindow):
         remember_directory(path)
         if os.path.normcase(path) in existing:
             return
-        label = os.path.basename(path) or path.replace(":", "")
-        item = QListWidgetItem(label)
+        item = QListWidgetItem(icon('folder', '#3468C5', 16), path)
         item.setToolTip(path)
         self.exclude_list.addItem(item)
 
@@ -2332,6 +2050,12 @@ class MultiDirDedupWindow(QMainWindow):
 
     # ── 扫描 ─────────────────────────────────────
 
+    def _show_results_message(self, title, detail, glyph='search'):
+        self._empty_icon.setPixmap(icon(glyph, '#087F72', 26).pixmap(26, 26))
+        self._empty_title.setText(title)
+        self._empty_desc.setText(detail)
+        self._empty_panel.show()
+
     def _start_scan(self):
         if self._closing or self._task_is_busy():
             return
@@ -2363,18 +2087,24 @@ class MultiDirDedupWindow(QMainWindow):
         self.dup_groups = []
         self._checkboxes = []
         self._row_size_map = {}
+        self._suspected_rows.clear()
+        self._dir_actions_scroll.hide()
+        self._update_selection_label()
 
         # 清空结果区
         self._row_file_map = {}
         self._row_widgets = {}
         self._group_widgets = {}
-        while self.groups_layout.count():
-            child = self.groups_layout.takeAt(0)
+        # 保留首项的状态提示卡，移除上次扫描的各组文件和末尾空白。
+        while self.groups_layout.count() > 1:
+            child = self.groups_layout.takeAt(1)
             if child.widget():
                 child.widget().deleteLater()
             elif child.layout():
                 self._clear_layout(child.layout())
 
+        self.summary_label.setText("正在扫描文件夹…")
+        self._show_results_message("正在查找符合条件的文件", "扫描结束后会自动检查重复内容。")
         self.scroll_content.updateGeometry()
 
         self._set_ui_state(True)
@@ -2404,6 +2134,7 @@ class MultiDirDedupWindow(QMainWindow):
             self._set_ui_state(False)
             self.scan_btn.setText('开始扫描重复文件')
             self.summary_label.setText(f'已取消 · 已找到 {len(results)} 个文件，尚未检查内容是否重复')
+            self._show_results_message("扫描已取消", "点击「开始扫描重复文件」重新检查。")
             self.status_bar.showMessage(self.summary_label.text())
             return
         self.status_bar.showMessage(
@@ -2415,6 +2146,7 @@ class MultiDirDedupWindow(QMainWindow):
             self._set_ui_state(False)
             self.scan_btn.setText("开始扫描重复文件")
             self.summary_label.setText("未找到符合条件的文件" + self._verification_note())
+            self._show_results_message("没有符合条件的文件", "请检查文件夹和文件大小范围后再试。")
             QMessageBox.information(self, "提示", "没有找到符合大小条件的文件" + self._verification_note())
             return
 
@@ -2425,10 +2157,15 @@ class MultiDirDedupWindow(QMainWindow):
             size_only_threshold = parse_size(
                 self.size_only_threshold_spin.value(), "GB")
         self.status_bar.showMessage("正在检查文件内容是否重复…")
+        self.summary_label.setText(f"已找到 {len(results)} 个文件")
+        self._show_results_message("正在查找重复文件", "检查完成后会按组显示结果。")
         self.status_label.setText("正在检查文件内容是否重复…")
         worker = MultiDirHashThread(
             self.scan_results, mode, size_only_threshold,
             file_snapshots=self._scan_snapshots)
+        self.pause_btn.setText('暂停')
+        self.pause_btn.setEnabled(True)
+        self.pause_btn.show()
         self._connect_worker('hash_thread', worker, self._task_generation,
             self._on_hash_finished, self._on_hash_error,
             [(worker.progress, self._on_hash_progress, False),
@@ -2445,13 +2182,33 @@ class MultiDirDedupWindow(QMainWindow):
             return
         self._set_ui_state(False)
         self.scan_btn.setText("开始扫描重复文件")
-        self.status_bar.showMessage("已取消扫描" if self._cancel_requested else "未能完成扫描")
+        message = "已取消扫描" if self._cancel_requested else "未能完成扫描"
+        self.status_bar.showMessage(message)
+        self.summary_label.setText(message + self._verification_note())
+        self._show_results_message(message, "请检查文件夹和扫描条件后再试。")
         if not self._cancel_requested:
             QMessageBox.critical(self, "扫描错误", msg)
 
     # ── 哈希计算 ─────────────────────────────────
 
+    def _toggle_pause(self):
+        worker = self.hash_thread
+        if self._closing or self._cancel_requested or not worker or not worker.isRunning():
+            return
+        if worker.is_paused():
+            worker.resume()
+            self.pause_btn.setText('暂停')
+            message = '正在继续检查文件内容…'
+        else:
+            worker.pause()
+            self.pause_btn.setText('继续')
+            message = '已暂停内容检查。点击「继续」后会重新检查未读完的文件。'
+        self.status_label.setText(message)
+        self.status_bar.showMessage(message)
+
     def _on_hash_current_file(self, path: str):
+        if self.hash_thread and self.hash_thread.is_paused():
+            return
         full_path = os.path.abspath(path)
         self.status_label.setText(f"正在检查内容：{full_path}")
         self.status_label.setToolTip(full_path)
@@ -2460,6 +2217,8 @@ class MultiDirDedupWindow(QMainWindow):
                           total: int, overall: int):
         self.progress_bar.setValue(overall)
         self.progress_bar.setFormat(f"{stage}  %p%")
+        if self.hash_thread and self.hash_thread.is_paused():
+            return
         detail = f"{done}/{total}" if total else "已完成"
         self.status_bar.showMessage(f"{stage}: {detail}")
 
@@ -2472,7 +2231,7 @@ class MultiDirDedupWindow(QMainWindow):
         self._finish_task()
         if self._scan_evidence_records is None:
             self._scan_evidence_records = list(self.scan_results)
-        self.dup_groups = [] if cancelled or self._closing else groups
+        self.dup_groups = [] if cancelled or self._closing else sorted(groups, key=is_size_only_group)
         self._row_file_map = dict(enumerate(self.scan_results))
         if self._closing:
             return
@@ -2480,28 +2239,30 @@ class MultiDirDedupWindow(QMainWindow):
         self.scan_btn.setText("开始扫描重复文件")
         if cancelled:
             self.summary_label.setText('已取消内容检查 · 尚不能确定文件是否重复')
+            self._show_results_message("内容检查已取消", "点击「开始扫描重复文件」重新检查。")
             self.status_bar.showMessage(self.summary_label.text())
             return
 
         total_dup_files = sum(len(g["files"]) for g in groups)
         cross_count = sum(1 for g in groups if g.get("cross_dir", False))
-        size_only_count = sum(1 for g in groups if g.get("size_only", False))
+        size_only_count = sum(is_size_only_group(g) for g in groups)
         group_count = len(groups)
 
         if group_count == 0:
             summary = "已检查的文件中未发现重复内容" + self._verification_note()
             self.summary_label.setText(summary)
+            self._show_results_message("已检查的文件中未发现重复内容", "可以更换文件夹或调整扫描条件。", "check")
             self.status_bar.showMessage(summary)
             QMessageBox.information(self, "结果", summary)
             return
 
-        mode_label = "比较所有文件" if self.compare_mode.currentIndex() == 0 else "仅比较不同文件夹"
-        self.summary_label.setText(
-            f"{mode_label} — {group_count} 组重复, "
-            f"共 {total_dup_files} 个文件, "
-            f"其中 {cross_count} 组来自不同文件夹, "
-            f"{size_only_count} 组只比较了大小，未检查内容" + self._verification_note()
-        )
+        summary = (f"已确认重复 {group_count - size_only_count} 组"
+                   f" · 疑似重复 {size_only_count} 组 · 共 {total_dup_files} 个文件")
+        if cross_count:
+            summary += f" · 跨文件夹 {cross_count} 组"
+        if size_only_count:
+            summary += " · 批量勾选会跳过疑似重复组"
+        self.summary_label.setText(summary + self._verification_note())
 
         self._build_results_ui()
         self._build_dir_actions()
@@ -2509,9 +2270,6 @@ class MultiDirDedupWindow(QMainWindow):
 
         self.status_bar.showMessage(
             f"检查完成 — 找到 {group_count} 组，共 {total_dup_files} 个文件" + self._verification_note())
-
-        # 延迟保存缓存（UI 已渲染，内存已释放哈希数据）
-        save_hash_cache()
 
     def _on_hash_error(self, msg: str):
         thread = self.hash_thread
@@ -2523,7 +2281,10 @@ class MultiDirDedupWindow(QMainWindow):
             return
         self._set_ui_state(False)
         self.scan_btn.setText("开始扫描重复文件")
-        self.status_bar.showMessage("已取消内容检查" if self._cancel_requested else "未能完成内容检查")
+        message = "已取消内容检查" if self._cancel_requested else "未能完成内容检查"
+        self.status_bar.showMessage(message)
+        self.summary_label.setText(message + self._verification_note())
+        self._show_results_message(message, "请检查文件是否仍可访问后再试。")
         if not self._cancel_requested:
             QMessageBox.critical(self, "未能检查文件内容", msg)
 
@@ -2531,10 +2292,13 @@ class MultiDirDedupWindow(QMainWindow):
 
     def _build_results_ui(self):
         """为每个重复组构建 QGroupBox"""
+        self._empty_panel.hide()
         self._checkboxes = []
         self._row_size_map = {}
         self._row_widgets = {}
         self._group_widgets = {}
+        self._suspected_rows = {row[0] for group in self.dup_groups if is_size_only_group(group)
+                                for row in group['files']}
 
         for group_idx, group in enumerate(self.dup_groups):
             gb = self._build_group_widget(group_idx, group)
@@ -2554,54 +2318,52 @@ class MultiDirDedupWindow(QMainWindow):
         total_size = sum(s for _, _, s, _ in group["files"])
         cross = group.get("cross_dir", False)
         dir_count = group.get("dir_count", 1)
-        size_only = group.get("size_only", False)
-        gb = QGroupBox()
-        gb.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E3E9ED;"
-            "border-radius: 12px; margin: 0; }")
-        layout = QVBoxLayout(gb)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(10)
+        size_only = is_size_only_group(group)
+        gb, layout = _group_panel(size_only)
 
         op_row = QHBoxLayout()
         op_row.setSpacing(8)
-        title = QLabel(f"重复组 {group_idx + 1:02d}")
-        title.setStyleSheet("font-size: 14px; font-weight: 600; color: #172B3A;")
+        title = QLabel(f"{'疑似重复' if size_only else '重复组'} {group_idx + 1:02d}")
+        title.setObjectName('sectionTitle')
         op_row.addWidget(title)
         if size_only:
-            state = QLabel("大小相同 · 未检查内容")
+            state = QLabel("仅按大小分组")
             state.setStyleSheet(
-                "background: #FFF4DF; color: #A87525; border-radius: 5px;"
-                "padding: 3px 8px; font-size: 11px;")
+                "background: #FFF4DF; color: #8D570B; border-radius: 5px;"
+                "padding: 3px 8px; font-size: 12px;")
         else:
-            state = QLabel(f"来自 {dir_count} 个文件夹" if cross else "来自同一文件夹")
+            state = QLabel("内容相同")
             state.setStyleSheet(
-                "background: #EAF5F2; color: #147D70; border-radius: 5px;"
-                "padding: 3px 8px; font-size: 11px;")
-        op_row.addWidget(state)
-        details = QLabel(f"{file_count} 个文件 · {format_size(total_size)}")
+                "background: #E4F5EF; color: #146A59; border-radius: 5px;"
+                "padding: 3px 8px; font-size: 12px;")
+        op_row.addWidget(state, alignment=Qt.AlignmentFlag.AlignVCenter)
+        location = f"{dir_count} 个来源文件夹" if cross else "同一来源文件夹"
+        details = QLabel(f"{file_count} 个文件 · {format_size(total_size)} · {location}")
         gb._title_label = title
         gb._details_label = details
-        details.setStyleSheet("font-size: 12px; color: #748593;")
+        gb._state_label = state
+        details.setObjectName('muted')
         op_row.addWidget(details)
         op_row.addStretch()
-        first_btn = QPushButton("保留第一个")
-        first_btn.setMinimumHeight(30)
-        last_btn = QPushButton("保留最后一个")
-        last_btn.setMinimumHeight(30)
-        op_row.addWidget(first_btn)
-        op_row.addWidget(last_btn)
+        if not size_only:
+            first_btn = QPushButton("保留第一个")
+            first_btn.setMinimumHeight(30)
+            last_btn = QPushButton("保留最后一个")
+            last_btn.setMinimumHeight(30)
+            op_row.addWidget(first_btn)
+            op_row.addWidget(last_btn)
+            gb._keep_actions = (first_btn, last_btn)
+        else:
+            match_info = QLabel("请手动勾选。处理前会核对内容，至少保留一份。")
+            match_info.setStyleSheet("font-size: 12px; color: #8D570B;")
+            op_row.addWidget(match_info)
+            gb._keep_actions = (match_info,)
         layout.addLayout(op_row)
-        match_label = ("这组文件只比较了大小，未检查内容。移动或删除前请自行确认。"
-                       if size_only else "已检查内容，这组文件内容相同。")
-        match_info = QLabel(match_label)
-        match_info.setStyleSheet(
-            f"font-size: 11px; color: {'#A87525' if size_only else '#8A9AA6'};")
-        layout.addWidget(match_info)
 
         files_layout = QVBoxLayout()
         files_layout.setSpacing(3)
         group_cbs: list[tuple[int, QCheckBox]] = []
+        album = {idx: os.path.join(root, rel) for idx, rel, _, root in group['files']}
         for file_idx, (row_idx, rel_path, size, src_dir) in enumerate(group["files"]):
             self._row_size_map[row_idx] = size
             src_label = os.path.basename(src_dir) or src_dir.replace(":", "")
@@ -2614,30 +2376,37 @@ class MultiDirDedupWindow(QMainWindow):
             row_widget = QFrame()
             row_widget.setObjectName("duplicateFileRow")
             row_widget.setStyleSheet(
-                "QFrame#duplicateFileRow { background: #F7F9FA; border: 0; border-radius: 6px; }")
+                "QFrame#duplicateFileRow { background: #F5F8FC; border: 0; border-radius: 7px; }"
+                "QFrame#duplicateFileRow:hover { background: #EDF3FB; }")
             row_widget.setContextMenuPolicy(
                 Qt.ContextMenuPolicy.CustomContextMenu)
             row_widget.customContextMenuRequested.connect(
                 self._on_file_context_menu)
             row_widget._row_idx = row_idx
             row_layout_inner = QHBoxLayout(row_widget)
-            row_layout_inner.setContentsMargins(12, 8, 12, 8)
-            row_layout_inner.setSpacing(12)
+            row_layout_inner.setContentsMargins(10, 4, 12, 4)
+            row_layout_inner.setSpacing(10)
+            add_group_thumbnail(row_layout_inner, album[row_idx], album, self._row_file_map)
             row_layout_inner.addWidget(cb, 1)
-            meaning = QLabel('保留')
-            meaning.setStyleSheet('font-size: 11px; color: #748593;')
-            cb.toggled.connect(lambda checked, label=meaning: label.setText(
-                '移动或删除' if checked else '保留'))
-            row_layout_inner.addWidget(meaning)
-            source = QLabel(src_label)
+            meaning = QLabel()
+            row_widget._meaning_label = meaning
+            action = '核对后处理' if size_only else '移动或删除'
+            _file_decision(meaning, False, action)
+            cb.toggled.connect(lambda checked, label=meaning, text=action: _file_decision(label, checked, text))
+            row_layout_inner.addWidget(meaning, alignment=Qt.AlignmentFlag.AlignVCenter)
+            source = QLabel()
+            source.setTextFormat(Qt.TextFormat.PlainText)
+            source.setObjectName('muted')
+            source.ensurePolished()
+            source.setFixedWidth(154)
+            source.setText(source.fontMetrics().elidedText(src_label, Qt.TextElideMode.ElideMiddle, 150))
+            source.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             source.setToolTip(src_dir)
-            source.setMaximumWidth(160)
-            source.setStyleSheet("font-size: 11px; color: #147D70;")
             row_layout_inner.addWidget(source)
             file_size = QLabel(format_size(size))
             file_size.setMinimumWidth(74)
             file_size.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            file_size.setStyleSheet("font-size: 12px; color: #748593;")
+            file_size.setObjectName('muted')
             row_layout_inner.addWidget(file_size)
             files_layout.addWidget(row_widget)
             self._row_widgets[row_idx] = row_widget
@@ -2645,12 +2414,13 @@ class MultiDirDedupWindow(QMainWindow):
 
         self._checkboxes.extend(group_cbs)
         layout.addLayout(files_layout)
-        first_btn.clicked.connect(
-            lambda cbs=group_cbs: self._batched_set_group_check(cbs, keep_first=True)
-        )
-        last_btn.clicked.connect(
-            lambda cbs=group_cbs: self._batched_set_group_check(cbs, keep_first=False)
-        )
+        if not size_only:
+            first_btn.clicked.connect(
+                lambda checked=False: self._batched_set_group_check(group_cbs, keep_first=True)
+            )
+            last_btn.clicked.connect(
+                lambda checked=False: self._batched_set_group_check(group_cbs, keep_first=False)
+            )
         return gb
 
     @staticmethod
@@ -2724,14 +2494,21 @@ class MultiDirDedupWindow(QMainWindow):
         self.dir_actions_widget.setVisible(True)
         self._dir_actions_scroll.setVisible(True)
 
+        def folder_button(path):
+            button = QPushButton()
+            button.ensurePolished()
+            label = os.path.basename(path) or path
+            label = button.fontMetrics().elidedText(label, Qt.TextElideMode.ElideMiddle, 160)
+            button.setText(label.replace('&', '&&'))
+            return button
+
         # "保留来自" 行
         self.dir_actions_layout.addWidget(QLabel("优先保留："))
         for d in source_dirs:
-            label = os.path.basename(d) or d.replace(":", "")
-            btn = QPushButton(label)
-            btn.setMinimumHeight(30)
-            btn.setStyleSheet("background-color: #EAF5F2; color: #147D70; border-color: #D2EAE3;")
-            btn.setToolTip(f'保留这个文件夹中的文件，并勾选其他文件夹中的重复文件用于移动或删除。\n{d}')
+            btn = folder_button(d)
+            btn.setProperty('role', 'tint')
+            btn.setToolTip(f'保留此文件夹中的文件，勾选同组的其他重复文件。'
+                           f'没有此文件夹的组和疑似重复组会取消勾选。\n{d}')
             btn.clicked.connect(
                 lambda checked, sd=d: self._keep_only_from(sd)
             )
@@ -2742,10 +2519,7 @@ class MultiDirDedupWindow(QMainWindow):
         # "取消来自" 行
         self.dir_actions_layout.addWidget(QLabel("取消勾选："))
         for d in source_dirs:
-            label = os.path.basename(d) or d.replace(":", "")
-            btn = QPushButton(label)
-            btn.setMinimumHeight(30)
-            btn.setStyleSheet("background-color: #F3F6F8; color: #526579; border-color: #E3E9ED;")
+            btn = folder_button(d)
             btn.setToolTip(f'取消勾选这个文件夹中的文件，将它们保留下来。其他勾选不变。\n{d}')
             btn.clicked.connect(
                 lambda checked, sd=d: self._deselect_from(sd)
@@ -2771,15 +2545,10 @@ class MultiDirDedupWindow(QMainWindow):
         return rows
 
     def _keep_only_from(self, src_dir: str):
-        """保留来自指定目录的文件（不勾选=不删除）"""
-        keep_rows = self._rows_from_dir(src_dir)
-        self._batch_updating = True
-        try:
-            for row_idx, cb in self._checkboxes:
-                cb.setChecked(row_idx not in keep_rows)  # 非保留 = 勾选删除
-        finally:
-            self._batch_updating = False
-        self._update_selection_label()
+        """Only mark files with a verified duplicate in the preferred directory."""
+        self._select_confirmed(
+            lambda files: (row[0] for row in files if row[3] != src_dir),
+            preferred_dir=src_dir)
 
     def _deselect_from(self, src_dir: str):
         """取消勾选来自指定目录的文件（不删除）"""
@@ -2795,56 +2564,60 @@ class MultiDirDedupWindow(QMainWindow):
 
     # ── 批量选择 ─────────────────────────────────
 
-    def _set_all_check(self, checked: bool):
+    def _replace_selection(self, rows):
         self._batch_updating = True
         try:
-            for _, cb in self._checkboxes:
-                cb.setChecked(checked)
+            for row, cb in self._checkboxes:
+                cb.setChecked(row in rows)
         finally:
             self._batch_updating = False
         self._update_selection_label()
+
+    def _select_confirmed(self, select_rows, preferred_dir=None):
+        """Replace, never add to, the selection so skipped groups stay protected."""
+        rows = set()
+        suspected = missing = 0
+        for group in self.dup_groups:
+            files = group['files']
+            if len(files) < 2:
+                continue
+            if is_size_only_group(group):
+                suspected += 1
+                continue
+            if preferred_dir is not None and not any(row[3] == preferred_dir for row in files):
+                missing += 1
+                continue
+            rows.update(select_rows(files))
+        self._replace_selection(rows)
+        notes = []
+        if preferred_dir is not None:
+            name = os.path.basename(preferred_dir) or preferred_dir
+            notes.append(f'已优先保留「{name}」中的文件')
+        notes.append(f'已勾选 {len(rows)} 个文件')
+        if missing:
+            notes.append(f'{missing} 组没有来自所选文件夹的文件，已跳过')
+        if suspected:
+            notes.append(f'已跳过 {suspected} 组疑似重复，请单独勾选')
+        self.status_bar.showMessage(' · '.join(notes))
+
+    def _set_all_check(self, checked: bool):
+        if checked:
+            self._select_confirmed(lambda files: (row[0] for row in files))
+        else:
+            self._replace_selection(set())
+            self.status_bar.showMessage('已取消全部勾选')
 
     def _keep_first_all(self):
-        """每个组保留第一个，勾选其余（标记删除）"""
-        self._batch_updating = True
-        try:
-            for group in self.dup_groups:
-                first_idx = group["files"][0][0]
-                for row_idx, _, _, _ in group["files"]:
-                    for cb_row, cb in self._checkboxes:
-                        if cb_row == row_idx:
-                            cb.setChecked(cb_row != first_idx)
-                            break
-        finally:
-            self._batch_updating = False
-        self._update_selection_label()
+        self._select_confirmed(lambda files: (row[0] for row in files[1:]))
 
     def _keep_last_all(self):
-        """每个组保留最后一个，勾选其余（标记删除）"""
-        self._batch_updating = True
-        try:
-            for group in self.dup_groups:
-                last_idx = group["files"][-1][0]
-                for row_idx, _, _, _ in group["files"]:
-                    for cb_row, cb in self._checkboxes:
-                        if cb_row == row_idx:
-                            cb.setChecked(cb_row != last_idx)
-                            break
-        finally:
-            self._batch_updating = False
-        self._update_selection_label()
+        self._select_confirmed(lambda files: (row[0] for row in files[:-1]))
 
     def _invert_selection(self):
-        """反选：勾选的取消，未勾选的选中"""
-        self._batch_updating = True
-        try:
-            for _, cb in self._checkboxes:
-                cb.setChecked(not cb.isChecked())
-        finally:
-            self._batch_updating = False
-        self._update_selection_label()
+        checked = {row for row, cb in self._checkboxes if cb.isChecked()}
+        self._select_confirmed(lambda files: (row[0] for row in files if row[0] not in checked))
 
-    def _update_selection_label(self):
+    def _update_selection_label(self, checked=None):
         if self._batch_updating:
             return
         total_size = 0
@@ -2856,9 +2629,12 @@ class MultiDirDedupWindow(QMainWindow):
                 count += 1
                 seen.add(row_idx)
                 total_size += size_map.get(row_idx, 0)
+        suspected = len(seen & self._suspected_rows)
+        notice = f' · {suspected} 个待核对' if suspected else ''
         self.selection_label.setText(
-            f"已勾选 {format_count(count, '个文件', '个文件')} · {format_size(total_size)}"
-        )
+            f"已选 {format_count(count, '个文件', '个文件')} · {format_size(total_size)}{notice}")
+        if checked is not None:
+            self.status_bar.showMessage('移动或删除前会核对每个勾选文件与保留文件的完整内容。')
         self.delete_btn.setEnabled(count > 0 and not self._operation_busy)
         self.move_btn.setEnabled(count > 0 and not self._operation_busy)
 
@@ -2876,12 +2652,46 @@ class MultiDirDedupWindow(QMainWindow):
         return files
 
     def _on_operation_file_result(self, path, target, status, reason):
-        if status != '成功':
+        if self._operation_busy:
+            # Hide completed rows immediately. Reconcile selection, group totals
+            # and the inventory once from the final report, even on cancellation.
+            if status == '成功':
+                if self._active_rows_by_path is None:
+                    self._active_rows_by_path = {
+                        os.path.normcase(entry[0]): row for row, entry in self._row_file_map.items()}
+                widget = self._row_widgets.get(self._active_rows_by_path.get(os.path.normcase(path)))
+                if widget:
+                    widget.hide()
+            return
+        self._apply_cleanup_results([dict(path=path, status=status)])
+
+    def _apply_cleanup_results(self, records):
+        self._active_rows_by_path = None
+        completed = {os.path.normcase(row['path']) for row in records if row.get('status') == '成功'}
+        skipped = {os.path.normcase(row['path']) for row in records if row.get('status') == '跳过'}
+        if not completed and not skipped:
+            return
+        if skipped:
+            # Size matches with different contents remain visible and unmarked.
+            self._batch_updating = True
+            try:
+                for row, cb in self._checkboxes:
+                    entry = self._row_file_map.get(row)
+                    if entry and os.path.normcase(entry[0]) in skipped:
+                        cb.setChecked(False)
+                        widget = self._row_widgets.get(row)
+                        if widget and row in self._suspected_rows:
+                            widget._meaning_label.setText('内容不同 · 已保留')
+            finally:
+                self._batch_updating = False
+        if not completed:
+            self._update_selection_label()
             return
         removed = {row for row, entry in self._row_file_map.items()
-                   if os.path.normcase(entry[0]) == os.path.normcase(path)}
+                   if os.path.normcase(entry[0]) in completed}
         self.scan_results = [entry for entry in self.scan_results
-                             if os.path.normcase(entry[0]) != os.path.normcase(path)]
+                             if os.path.normcase(entry[0]) not in completed]
+        self._suspected_rows.difference_update(removed)
         for row in removed:
             self._row_file_map.pop(row, None)
             self._row_size_map.pop(row, None)
@@ -2890,6 +2700,8 @@ class MultiDirDedupWindow(QMainWindow):
                 widget.hide()
         self._checkboxes = [(row, cb) for row, cb in self._checkboxes if row not in removed]
         for group in self.dup_groups:
+            if not any(entry[0] in removed for entry in group['files']):
+                continue
             group['files'] = [entry for entry in group['files'] if entry[0] not in removed]
             widget = self._group_widgets.get(id(group))
             if not widget:
@@ -2902,13 +2714,17 @@ class MultiDirDedupWindow(QMainWindow):
                 widget._details_label.setText(f'剩余 {remaining} 个文件 · {format_size(size)}')
                 if remaining == 1:
                     widget._title_label.setText('已清理 · 剩余文件')
+                    widget._state_label.hide()
+                    for action in widget._keep_actions:
+                        action.hide()
         self.dup_groups = [group for group in self.dup_groups if group['files']]
-        active_groups = sum(len(group['files']) > 1 for group in self.dup_groups)
+        active_groups = [group for group in self.dup_groups if len(group['files']) > 1]
+        suspected = sum(is_size_only_group(group) for group in active_groups)
         remaining_files = sum(len(group['files']) for group in self.dup_groups)
         remaining_size = sum(entry[2] for group in self.dup_groups for entry in group['files'])
         self.summary_label.setText(
             f'列表剩余 {remaining_files} 个文件 · {format_size(remaining_size)}'
-            f' · 当前仍有 {active_groups} 组重复')
+            f' · 当前仍有 {len(active_groups) - suspected} 组重复 · 疑似重复 {suspected} 组')
         self._update_selection_label()
 
     def _show_operation_results(self):
@@ -3006,11 +2822,13 @@ class MultiDirDedupWindow(QMainWindow):
         self._last_operation = operation
         self._last_operation_cancelled = (self._cancel_requested
             or bool(getattr(thread, 'cancelled', False)))
+        from task_center import remember_result
+        from operation_results import completion_text
+        remember_result(operation, self._last_operation_history_id,
+                        completion_text(records, self._last_operation_cancelled),
+                        getattr(thread, 'dest_dir', '') if operation == '移动' else '')
         if not self._closing:
-            for row in records:
-                if row.get('status') == '成功':
-                    self._on_operation_file_result(row['path'], row.get('target', ''),
-                                                   row['status'], row.get('reason', ''))
+            self._apply_cleanup_results(records)
         self._finish_task()
         return records
 
@@ -3085,6 +2903,7 @@ class MultiDirDedupWindow(QMainWindow):
                    f"总大小: {format_size(total_size)}\n\n"
                    f"需要时可从回收站恢复。未勾选的文件会保留。")
 
+        msg += _suspected_cleanup_notice(retained)
         if not self._confirm_file_operation(
                 '确认永久删除' if force_permanent else '确认删除', msg, files_to_delete):
             return
@@ -3244,7 +3063,8 @@ class MultiDirDedupWindow(QMainWindow):
             '确认移动', f"将勾选的文件移动到下面的文件夹？\n\n"
             f"共 {len(files_to_move)} 个文件\n"
             f"总大小: {format_size(total_size)}\n\n"
-            f"移动到：{dest}\n\n移动后，文件会从原位置移走。未勾选的文件会保留。", files_to_move):
+            f"移动到：{dest}\n\n移动后，文件会从原位置移走。未勾选的文件会保留。"
+            + _suspected_cleanup_notice(retained), files_to_move):
             return
         if not self._review_is_current(revision):
             return
@@ -3305,6 +3125,7 @@ class MultiDirDedupWindow(QMainWindow):
     # ── UI 状态管理 ──────────────────────────────
 
     def _set_ui_state(self, busy: bool):
+        self.pause_btn.hide()
         self._activity_widget.setVisible(busy)
         self.src_list.setEnabled(not busy)
         self.add_dir_btn.setEnabled(not busy)
@@ -3334,6 +3155,7 @@ class MultiDirDedupWindow(QMainWindow):
         self.progress_bar.setVisible(busy)
         self.cancel_btn.setVisible(busy)
         if busy:
+            self.progress_bar.setFormat('%p%')
             self.progress_bar.setValue(0)
 
     def _set_delete_ui_state(self, deleting: bool):
@@ -3354,6 +3176,7 @@ class MultiDirDedupWindow(QMainWindow):
         self.progress_bar.setVisible(deleting)
         self.cancel_btn.setVisible(deleting)
         if deleting:
+            self.progress_bar.setFormat('%p%')
             self.progress_bar.setValue(0)
 
     def _set_move_ui_state(self, moving: bool):
@@ -3374,6 +3197,7 @@ class MultiDirDedupWindow(QMainWindow):
         self.progress_bar.setVisible(moving)
         self.cancel_btn.setVisible(moving)
         if moving:
+            self.progress_bar.setFormat('%p%')
             self.progress_bar.setValue(0)
 
     def _set_group_boxes_enabled(self, enabled: bool):
@@ -3397,6 +3221,7 @@ class MultiDirDedupWindow(QMainWindow):
             worker.cancel()
         if workers or self._active_task is not None:
             self.cancel_btn.setEnabled(False)
+            self.pause_btn.setEnabled(False)
             self.status_bar.showMessage('正在取消，等待当前文件处理完成…')
 
     def closeEvent(self, event):

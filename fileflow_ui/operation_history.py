@@ -105,8 +105,11 @@ class HistoryStore:
             connection.close()
 
     def add_task(self, kind, records, *, source_dirs=None, target_dir='',
-                 cancelled=False, parent_id=None, options=None, started_at=None):
-        task_id = uuid.uuid4().hex
+                 cancelled=False, parent_id=None, options=None, started_at=None,
+                 transfer_id=None):
+        # Use the manifest's UUID for the final record. Recovery can therefore
+        # distinguish an orphan from a previously committed task.
+        task_id = uuid.UUID(hex=transfer_id).hex if transfer_id else uuid.uuid4().hex
         clean, invalid = [], 0
         for value in records:
             try:
@@ -115,6 +118,15 @@ class HistoryStore:
                 invalid += 1
                 LOGGER.warning('操作历史忽略了无法序列化的逐文件结果')
         counts = dict(Counter(row['status'] for row in clean))
+        if kind == '文件拷贝' and counts.get('未处理'):
+            # Keep the candidate *on its pending rows*, so another interrupted
+            # continuation can still verify it without reloading all ancestors.
+            copies = {row['copy_group']: row['target'] for row in clean
+                      if type(row.get('copy_group')) is int and row['status'] == '成功'}
+            for row in clean:
+                group = row.get('copy_group')
+                if row['status'] == '未处理' and type(group) is int and group in copies:
+                    row['previous_copy'] = copies[group]
         summary = summarize_results(clean, cancelled)
         if invalid:
             summary += ' · 无法记录 %d 项' % invalid
@@ -223,13 +235,14 @@ class HistoryStore:
 
 
 def record_operation(kind, records, *, source_dirs=None, target_dir='',
-                     cancelled=False, parent_id=None, options=None, started_at=None):
+                     cancelled=False, parent_id=None, options=None, started_at=None,
+                     transfer_id=None):
     """Save one terminal snapshot; history failures must never fail a file job."""
     try:
         return HistoryStore().add_task(kind, records, source_dirs=source_dirs,
                                       target_dir=target_dir, cancelled=cancelled,
                                       parent_id=parent_id, options=options,
-                                      started_at=started_at)
+                                      started_at=started_at, transfer_id=transfer_id)
     except Exception:
         LOGGER.exception('保存操作历史失败；文件操作结果不受影响')
         return None

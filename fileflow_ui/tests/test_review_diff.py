@@ -74,6 +74,19 @@ class ReviewDiffTests(unittest.TestCase):
         window._last_fill_side = 'A'
         return window
 
+    def test_case_distinct_selection_and_success_keep_the_unprocessed_entry(self):
+        window = self.window()
+        paths = [str(self.a / name) for name in ('RAW.jpg', 'raw.jpg')]
+        window.dir_a, window.dir_b = str(self.a), str(self.b)
+        window.scan_results_a = [(path, 4) for path in paths]
+        window.diff_entries = [DiffCompareThread._entry(os.path.basename(path), path_a=path,
+            size_a=4, status=STATUS_ONLY_IN_A) for path in paths]
+        window._selected_sides = {0: {'A'}, 1: {'A'}}
+        self.assertCountEqual([p for p, _, _ in window._get_selected_files()], paths)
+        window._apply_successful_file(paths[0])
+        self.assertEqual(window.scan_results_a, [(paths[1], 4)])
+        self.assertEqual(window.diff_entries[1]['path_a'], paths[1])
+
     def prepare(self, window, count):
         records = []
         for index in range(count):

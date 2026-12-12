@@ -58,16 +58,12 @@ class FreshContentSafetyTests(unittest.TestCase):
         worker.retained_candidates = self.plan()
         return worker
 
-    def test_both_hashes_reread_in_place_changes_despite_cached_matching_metadata(self):
-        for function, cache in ((dedup.compute_file_hash, dedup._hash_cache),
-                                (dedup.compute_partial_hash, dedup._partial_hash_cache)):
+    def test_both_hashes_reread_in_place_changes_despite_matching_metadata(self):
+        for function in (dedup.compute_file_hash, dedup.compute_partial_hash):
             self.b.write_bytes(b'AAAA')
             before = function(str(self.b))
             self.snapshots[str(self.b)] = snapshot_file(self.b)
             self.mutate(self.b)
-            # Make the same cache-hit conditions explicit on non-Windows too.
-            entry = cache[str(self.b)]
-            cache[str(self.b)] = (*entry[:-1], snapshot_file(self.b))
             self.assertNotEqual(function(str(self.b)), before)
 
     def test_new_scan_never_uses_old_cached_content_to_form_false_duplicates(self):
@@ -123,18 +119,71 @@ class FreshContentSafetyTests(unittest.TestCase):
         self.assertTrue(self.b.exists())
         self.assertEqual(self.a.read_bytes(), b'BBBB')
 
-    def test_explicit_size_only_group_keeps_original_opt_in_behavior(self):
+    def test_size_only_scan_never_authorizes_cleanup_of_different_contents(self):
+        self.groups[0].update(hash='size-only:4', size_only=True)
+        self.b.write_bytes(b'BBBB')
+        self.snapshots[str(self.b)] = snapshot_file(self.b)
+        for operation in ('delete', 'move'):
+            with self.subTest(operation=operation):
+                worker = self.worker(operation, force=True)
+                with patch('dedup.compute_file_hash', wraps=dedup.compute_file_hash) as hashing, \
+                        patch('dedup.send2trash.send2trash') as recycle, \
+                        patch('dedup.shutil.move') as moving:
+                    worker.run()
+                self.assertCountEqual([call.args[0] for call in hashing.call_args_list],
+                                      [str(self.a), str(self.b)])
+                recycle.assert_not_called()
+                moving.assert_not_called()
+                self.assertEqual(worker.results[0]['status'], '跳过')
+                self.assertIn('内容不同', worker.results[0]['reason'])
+                self.assertEqual(self.a.read_bytes(), b'AAAA')
+                self.assertEqual(self.b.read_bytes(), b'BBBB')
+
+    def test_size_only_candidate_with_equal_contents_is_allowed_after_full_verification(self):
         self.groups[0].update(hash='size-only:4', size_only=True)
         worker = self.worker()
-        self.mutate(self.b)
-        # Match current metadata for portability; Windows already has it.
-        worker.source_snapshots[str(self.b)] = snapshot_file(self.b)
-        with patch('dedup.compute_file_hash') as hashing, \
+        with patch('dedup.compute_file_hash', wraps=dedup.compute_file_hash) as hashing, \
                 patch('dedup.send2trash.send2trash', side_effect=os.unlink):
             worker.run()
-        hashing.assert_not_called()
+        self.assertEqual(hashing.call_count, 2)
         self.assertEqual(worker.results[0]['status'], '成功')
+        self.assertFalse(self.b.exists())
         self.assertTrue(self.a.exists())
+
+    def test_size_only_retry_uses_original_witness_but_fresh_contents(self):
+        self.groups[0].update(hash='size-only:4', size_only=True)
+        self.b.write_bytes(b'BBBB')
+        self.snapshots[str(self.b)] = snapshot_file(self.b)
+        worker = self.worker()
+        with patch('dedup.compute_file_hash', return_value=''), \
+                patch('dedup.send2trash.send2trash') as recycle:
+            worker.run()
+        recycle.assert_not_called()
+        self.assertEqual(worker.results[0]['status'], '失败')
+        window = dedup.MultiDirDedupWindow()
+        self.addCleanup(window.close)
+        self.assertTrue(window._prepare_retry_snapshots(worker.results))
+        retry = dedup.DeleteThread([self.rows[1]], force_permanent=True)
+        retry.retained_candidates = window._cleanup_plan(
+            retry.files, window._next_cleanup_is_retry, window._next_retained_candidates)
+        retry.source_snapshots = window._next_source_snapshots
+        with patch('dedup.send2trash.send2trash') as recycle:
+            retry.run()
+        recycle.assert_not_called()
+        self.assertEqual(retry.results[0]['status'], '跳过')
+        self.assertEqual(self.b.read_bytes(), b'BBBB')
+
+    def test_verification_io_error_cannot_trigger_permanent_delete_prompt(self):
+        self.groups[0].update(hash='size-only:4', size_only=True)
+        worker = self.worker()
+        completed = []
+        worker.finished.connect(lambda *args: completed.append(args))
+        with patch('dedup.verify_retained_content', side_effect=OSError('read error')), \
+                patch('dedup.send2trash.send2trash') as recycle:
+            worker.run()
+        recycle.assert_not_called()
+        self.assertEqual(completed[0][-1], [])
+        self.assertEqual(worker.results[0]['status'], '失败')
 
     def test_content_read_failure_never_becomes_a_permanent_delete_candidate(self):
         worker = self.worker(force=True)

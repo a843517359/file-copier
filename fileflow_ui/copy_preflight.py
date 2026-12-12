@@ -1,14 +1,15 @@
 """Read-only copy planning and the review shown before any destination write."""
 import os
 import shutil
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QThread
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QTableWidgetItem, QHeaderView, QAbstractItemView, QProgressBar, QMessageBox,
 )
 from utils import format_size
+from file_identity import FileChangedError, same_snapshot, snapshot_file
 from operation_results import describe_file_error
-from theme import make_header, style_table
+from theme import icon, make_header, style_table
 
 
 def available_space(destination):
@@ -24,17 +25,25 @@ def available_space(destination):
 
 
 def build_copy_plan(files, destination, resolver, skipped_count=0,
-                    handle_conflicts=True, hidden_selected=0):
+                    handle_conflicts=True, hidden_selected=0, source_snapshots=None,
+                    cancelled=None):
     plan = dict(files=list(files), destination=destination, count=len(files),
                 total_bytes=0, required_bytes=0, existing_count=0,
                 skipped_count=skipped_count, hidden_selected=hidden_selected,
                 handle_conflicts=handle_conflicts,
-                examples=[], errors=[], free_bytes=None)
+                examples=[], errors=[], free_bytes=None, snapshots={}, keys=[])
     for entry in files:
+        if cancelled and cancelled():
+            return None
         source, target, size, _ = resolver(entry, destination)
+        plan['keys'].append((source, target))
         try:
-            size = os.path.getsize(source)
-        except OSError as error:
+            current = snapshot_file(source)
+            expected = (source_snapshots or {}).get(source, current)
+            if current['size'] != size or not same_snapshot(expected, current):
+                raise FileChangedError('来源文件自上次扫描后已改变，请重新扫描。')
+            plan['snapshots'][source] = current
+        except (OSError, FileChangedError) as error:
             plan['errors'].append(source + '\n' + describe_file_error(error))
         plan['total_bytes'] += size
         exists = os.path.exists(target)
@@ -53,6 +62,76 @@ def build_copy_plan(files, destination, resolver, skipped_count=0,
     plan['enough_space'] = (plan['free_bytes'] is not None
                             and plan['required_bytes'] <= plan['free_bytes'])
     return plan
+
+
+class _Preparation(QThread):
+    def __init__(self, validator, args):
+        super().__init__()
+        self.validator, self.args = validator, args
+        self.problem = ''
+        self.cancelled = False
+        self.plan = None
+
+    def cancel(self):
+        self.cancelled = True
+        self.requestInterruption()
+
+    def run(self):
+        try:
+            self.problem = self.validator(*self.args[:2], cancelled=self.isInterruptionRequested)
+            if not self.problem and not self.isInterruptionRequested():
+                self.plan = build_copy_plan(*self.args, cancelled=self.isInterruptionRequested)
+        except Exception as error:
+            self.problem = describe_file_error(error)
+
+
+class _CheckingDialog(QDialog):
+    def __init__(self, owner, worker, count):
+        super().__init__(owner)
+        self.worker = worker
+        self.setWindowTitle('FileFlow · 复制前检查')
+        self.setMinimumWidth(400)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
+        self.note = QLabel(f'正在检查 {count:,} 个文件的来源、目标和可用空间…')
+        layout.addWidget(self.note)
+        progress = QProgressBar()
+        progress.setRange(0, 0)
+        layout.addWidget(progress)
+        self.cancel_btn = QPushButton('取消检查')
+        self.cancel_btn.clicked.connect(self.reject)
+        layout.addWidget(self.cancel_btn, 0, Qt.AlignmentFlag.AlignRight)
+        worker.finished.connect(self.accept, Qt.ConnectionType.QueuedConnection)
+
+    def reject(self):
+        self.stopped = True
+        self.worker.cancel()
+        self.note.setText('正在停止检查，文件尚未复制。')
+        self.cancel_btn.setEnabled(False)
+
+
+def prepare_copy_plan(owner, validator, *args):
+    """Run all filesystem checks off the GUI thread, keeping the review window scoped to its owner."""
+    worker = _Preparation(validator, args)
+    dialog = _CheckingDialog(owner, worker, len(args[0]))
+    owner.prepare_thread = worker
+    try:
+        worker.start()
+        # Skip a flash of the progress window on very small, local plans.
+        if not worker.wait(25):
+            dialog.exec()
+        worker.wait()
+        if getattr(owner, '_closing', False) or worker.cancelled:
+            return None
+        if worker.problem:
+            QMessageBox.critical(owner, '暂时无法复制', worker.problem)
+            return None
+        return worker.plan
+    finally:
+        owner.prepare_thread = None
+        dialog.deleteLater()
 
 
 class CopyPlanDialog(QDialog):
@@ -80,8 +159,13 @@ class CopyPlanDialog(QDialog):
                 f"按全部勾选文件预估所需空间 {format_size(plan['required_bytes'])}　｜　可用空间 {free}\n"
                 '执行时会重新检查内容。确认已有副本成功保存后，才跳过相同内容的文件。')
         summary.setWordWrap(True)
-        summary.setStyleSheet('background: #EAF4F0; padding: 14px; border-radius: 8px; color: #245C4E;')
+        summary.setStyleSheet('background: #E4F5F1; border: 1px solid #C6E8E1; padding: 12px 15px; '
+                              'border-radius: 9px; color: #155F55;')
         layout.addWidget(summary)
+        if plan.get('scan_failure_count'):
+            note = QLabel(f"扫描中另有 {plan['scan_failure_count']} 项未能读取。本次仅复制已勾选的文件，遗漏路径可在扫描明细和复制结果中查看。")
+            note.setWordWrap(True)
+            layout.addWidget(note)
         if plan['existing_count']:
             message = (f"保存位置已有 {plan['existing_count']} 个同名文件。先复制没有重名的文件，"
                        '再询问同名文件要跳过、覆盖还是另存一份。选择后会再次检查所需空间。'
@@ -95,11 +179,13 @@ class CopyPlanDialog(QDialog):
                           '筛选不会取消勾选。如不需要，请返回调整。')
             note.setWordWrap(True)
             layout.addWidget(note)
-        path_note = QLabel('复制后保存在哪里' + ('（展示前 20 个文件）' if plan['count'] > 20 else ''))
+        path_note = QLabel('保存路径预览' + ('（前 20 个文件）' if plan['count'] > 20 else ''))
         path_note.setObjectName('sectionTitle')
         layout.addWidget(path_note)
         table = QTableWidget(len(plan['examples']), 2)
-        table.setHorizontalHeaderLabels(['从这里复制', '复制后保存在这里'])
+        table.setHorizontalHeaderLabels(['来源文件', '复制后的保存位置'])
+        table.horizontalHeaderItem(0).setIcon(icon('folder', '#087F72', 16))
+        table.horizontalHeaderItem(1).setIcon(icon('drive', '#3468C5', 16))
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         table.setWordWrap(False)
@@ -125,7 +211,9 @@ class CopyPlanDialog(QDialog):
         cancel = QPushButton('返回修改')
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
-        self.confirm_button = QPushButton('开始复制')
+        self.confirm_button = QPushButton(f"开始复制（{plan['count']:,}）")
+        self.confirm_button.setIcon(icon('copy', '#FFFFFF', 16))
+        self.confirm_button.setMinimumWidth(140)
         self.confirm_button.setProperty('role', 'primary')
         self.confirm_button.setEnabled(bool(plan['count']) and plan['enough_space'] and not plan['errors'])
         self.confirm_button.clicked.connect(self.accept)

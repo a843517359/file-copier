@@ -1,7 +1,9 @@
 import atexit
 import logging
 import os
-import pickle
+import subprocess
+import sys
+from pathlib import Path
 import shutil
 import tempfile
 import time
@@ -21,7 +23,6 @@ import dedup
 from app_runtime import (
     APP_NAME,
     cancel_and_wait_for_threads,
-    get_app_data_dir,
     install_crash_logging,
 )
 
@@ -98,9 +99,40 @@ class RuntimeStabilityTests(unittest.TestCase):
             self.assertEqual(result, "")
             self.assertFalse(os.path.exists(marker_path))
 
-    def test_windows_invalid_process_handle_is_treated_as_stopped(self):
-        with patch("dedup.os.kill", side_effect=SystemError("invalid handle")):
-            self.assertFalse(dedup._process_is_running(999999))
+    @unittest.skipUnless(os.name == 'nt', 'Windows process handles')
+    def test_marker_probe_uses_only_read_access_and_keeps_unknown_owners(self):
+        with patch('dedup.ctypes.WinDLL') as library, patch('dedup.os.kill') as signal:
+            kernel = library.return_value
+            kernel.OpenProcess.return_value = 0
+            for error, retain in [(87, False), (5, True), (8, True)]:
+                with patch('dedup.ctypes.get_last_error', return_value=error):
+                    self.assertEqual(dedup._process_is_running(1234), retain)
+            kernel.OpenProcess.return_value = 42
+            for wait_status, retain in [(0, False), (258, True), (0xFFFFFFFF, True)]:
+                kernel.WaitForSingleObject.return_value = wait_status
+                self.assertEqual(dedup._process_is_running(1234), retain)
+                kernel.OpenProcess.assert_called_with(0x00100000, False, 1234)
+                kernel.WaitForSingleObject.assert_called_with(42, 0)
+                kernel.CloseHandle.assert_called_with(42)
+            signal.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process handles')
+    def test_live_sibling_hash_marker_is_preserved(self):
+        child = subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+        try:
+            with tempfile.TemporaryDirectory(dir=_DATA_DIR) as directory:
+                root = Path(directory)
+                marker = root / (str(child.pid) + '-1.txt')
+                marker.write_text(str(root / 'photo.jpg'), encoding='utf-8')
+                with patch.object(dedup, '_HASH_MARKER_DIR', directory), patch.object(
+                        dedup, '_CRASH_LOG', str(root / 'legacy.log')), patch(
+                        'dedup.os.kill', side_effect=AssertionError('must not signal a process')):
+                    dedup._load_skip_list()
+                self.assertTrue(marker.exists())
+                self.assertIsNone(child.poll())
+        finally:
+            child.communicate(input=b'\n', timeout=10)
+        self.assertEqual(child.returncode, 0)
 
     def test_rotating_crash_log_is_written(self):
         log_dir = os.path.join(_DATA_DIR, "logging-test")
@@ -118,36 +150,16 @@ class RuntimeStabilityTests(unittest.TestCase):
         with open(log_path, "r", encoding="utf-8") as log_file:
             self.assertIn("runtime stability test entry", log_file.read())
 
-    def test_hash_caches_use_app_local_data_directory(self):
-        expected = os.path.join(get_app_data_dir(), "cache")
-        self.assertEqual(dedup._CACHE_DIR, expected)
-        self.assertEqual(
-            dedup._CACHE_FILE,
-            os.path.join(expected, "full_hash_cache.pkl"),
-        )
-        self.assertEqual(
-            dedup._PARTIAL_CACHE_FILE,
-            os.path.join(expected, "partial_hash_cache.pkl"),
-        )
-
-    def test_partial_hash_is_persisted_but_comparisons_reread_content(self):
+    def test_partial_hash_rereads_file(self):
         with tempfile.TemporaryDirectory(dir=_DATA_DIR) as temp_dir:
-            file_path = os.path.join(temp_dir, "partial.bin")
-            with open(file_path, "wb") as output:
-                output.write(b"partial-cache-data" * 1024)
-            with dedup._cache_lock:
-                dedup._partial_hash_cache.pop(
-                    os.path.abspath(file_path), None)
-
-            with patch.object(dedup, "_maybe_checkpoint_cache"):
-                first = dedup.compute_partial_hash(file_path)
-            with patch("builtins.open", wraps=open) as reading:
-                second = dedup.compute_partial_hash(file_path)
-
+            path = os.path.join(temp_dir, 'sample.bin')
+            with open(path, 'wb') as sample:
+                sample.write(b'photo-data' * 1024)
+            first = dedup.compute_partial_hash(path)
+            with patch('builtins.open', wraps=open) as reading:
+                self.assertEqual(dedup.compute_partial_hash(path), first)
             self.assertTrue(first)
-            self.assertEqual(second, first)
-            reading.assert_any_call(os.path.abspath(file_path), "rb")
-            self.assertIn(os.path.abspath(file_path), dedup._partial_hash_cache)
+            reading.assert_any_call(path, 'rb')
 
     def test_adaptive_partial_hash_detects_middle_block_difference(self):
         with tempfile.TemporaryDirectory(dir=_DATA_DIR) as temp_dir:
@@ -162,8 +174,7 @@ class RuntimeStabilityTests(unittest.TestCase):
                 output.write(second_data)
 
             with patch.object(dedup, "_MEDIUM_SAMPLE_THRESHOLD", 64), \
-                    patch.object(dedup, "_MEDIUM_SAMPLE_BYTES", 8), \
-                    patch.object(dedup, "_maybe_checkpoint_cache"):
+                    patch.object(dedup, "_MEDIUM_SAMPLE_BYTES", 8):
                 first_hash = dedup.compute_partial_hash(
                     first_path, head_bytes=8, tail_bytes=8)
                 second_hash = dedup.compute_partial_hash(
@@ -171,92 +182,35 @@ class RuntimeStabilityTests(unittest.TestCase):
 
             self.assertNotEqual(first_hash, second_hash)
 
-    def test_dirty_cache_checkpoints_after_sixty_seconds(self):
-        original_dirty = dedup._cache_dirty
-        original_checkpoint = dedup._last_checkpoint_monotonic
-        try:
-            dedup._cache_dirty = True
-            dedup._last_checkpoint_monotonic = 100.0
-            with patch.object(dedup.time, "monotonic", return_value=160.1), \
-                    patch.object(dedup, "save_hash_cache") as save:
-                dedup._maybe_checkpoint_cache()
-            save.assert_called_once_with()
-            self.assertEqual(dedup._last_checkpoint_monotonic, 160.1)
-        finally:
-            dedup._cache_dirty = original_dirty
-            dedup._last_checkpoint_monotonic = original_checkpoint
-
-    def test_full_and_partial_caches_are_persisted_separately(self):
+    def test_startup_hashing_and_exit_never_open_legacy_digest_files(self):
         with tempfile.TemporaryDirectory(dir=_DATA_DIR) as temp_dir:
-            full_path = os.path.join(temp_dir, "full.pkl")
-            partial_path = os.path.join(temp_dir, "partial.pkl")
-            original_full = dedup._hash_cache
-            original_partial = dedup._partial_hash_cache
-            try:
-                dedup._hash_cache = {
-                    "C:\\full.bin": ("full-hash", 1.0, 100),
-                }
-                dedup._partial_hash_cache = {
-                    "C:\\partial.bin": (
-                        "partial-hash", 2.0, 200,
-                        "edges-v2:4096:4096"),
-                }
-                with patch.object(dedup, "_CACHE_FILE", full_path), \
-                        patch.object(dedup, "_PARTIAL_CACHE_FILE",
-                                     partial_path):
-                    dedup._save_hash_cache_sync()
-            finally:
-                dedup._hash_cache = original_full
-                dedup._partial_hash_cache = original_partial
-
-            with open(full_path, "rb") as full_file:
-                full_data = pickle.load(full_file)
-            with open(partial_path, "rb") as partial_file:
-                partial_data = pickle.load(partial_file)
-            self.assertIn("C:\\full.bin", full_data["entries"])
-            self.assertNotIn("C:\\partial.bin", full_data["entries"])
-            self.assertIn("C:\\partial.bin", partial_data["entries"])
-            self.assertNotIn("C:\\full.bin", partial_data["entries"])
-
-    def test_legacy_full_hash_cache_is_migrated(self):
-        with tempfile.TemporaryDirectory(dir=_DATA_DIR) as temp_dir:
-            legacy_path = os.path.join(temp_dir, "_hash_cache.pkl")
-            full_path = os.path.join(temp_dir, "full_hash_cache.pkl")
-            partial_path = os.path.join(temp_dir, "partial_hash_cache.pkl")
-            legacy_entries = {
-                "C:\\legacy.bin": ("legacy-full-hash", 3.0, 300),
-            }
-            with open(legacy_path, "wb") as legacy_file:
-                pickle.dump(
-                    {"_v": dedup._CACHE_VERSION,
-                     "entries": legacy_entries},
-                    legacy_file,
-                    protocol=pickle.HIGHEST_PROTOCOL,
-                )
-
-            original_full = dedup._hash_cache
-            original_partial = dedup._partial_hash_cache
-            original_dirty = dedup._cache_dirty
-            original_generation = dedup._cache_generation
-            try:
-                with patch.object(dedup, "_CACHE_FILE", full_path), \
-                        patch.object(dedup, "_PARTIAL_CACHE_FILE",
-                                     partial_path), \
-                        patch.object(dedup, "_LEGACY_CACHE_FILE",
-                                     legacy_path):
-                    dedup._load_hash_cache()
-                    self.assertEqual(dedup._hash_cache, legacy_entries)
-                    self.assertEqual(dedup._partial_hash_cache, {})
-                    self.assertTrue(os.path.isfile(full_path))
-            finally:
-                dedup._hash_cache = original_full
-                dedup._partial_hash_cache = original_partial
-                dedup._cache_dirty = original_dirty
-                dedup._cache_generation = original_generation
-
-            with open(full_path, "rb") as full_file:
-                migrated = pickle.load(full_file)
-            self.assertEqual(migrated["entries"], legacy_entries)
+            root = Path(temp_dir)
+            (root / 'cache').mkdir()
+            legacy = [root / '_hash_cache.pkl', root / 'cache' / 'full_hash_cache.pkl',
+                      root / 'cache' / 'partial_hash_cache.pkl']
+            for path in legacy:
+                path.write_bytes(b'legacy fixture')
+            source = root / 'one.jpg'
+            source.write_bytes(b'photo')
+            script = """
+import os, sys
+from PyQt6.QtWidgets import QApplication
+def watch(event, args):
+    if event == 'open' and isinstance(args[0], str) and args[0].endswith('.pkl'):
+        print('OPENED_PICKLE', args[0])
+sys.addaudithook(watch)
+sys.frozen = True
+sys.executable = os.path.join(sys.argv[1], 'FileFlow.exe')
+import dedup
+assert dedup.compute_partial_hash(sys.argv[2])
+assert dedup.compute_file_hash(sys.argv[2])
+"""
+            result = subprocess.run([sys.executable, '-c', script, str(root), str(source)],
+                env=dict(os.environ, FILE_COPY_TOOL_DATA_DIR=temp_dir),
+                cwd=str(Path(dedup.__file__).parent), capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b'OPENED_PICKLE', result.stdout)
+            self.assertTrue(all(path.read_bytes() == b'legacy fixture' for path in legacy))
 
 
 if __name__ == "__main__":

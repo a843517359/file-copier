@@ -8,7 +8,7 @@ import os
 
 from fill import (
     FillSafetyError, validate_roots, validated_relative, _joined, _source_info,
-    _check_chain, target_classification,
+    target_classification,
 )
 from operation_results import describe_file_error
 
@@ -52,7 +52,7 @@ def _selected_indexes(entries, indexes):
 
 
 def build_diff_fill_records(entries, source_root, target_root, source_side,
-                            indexes=None):
+                            indexes=None, *, cancelled=lambda: False):
     """Return safe ``FillCopyThread`` records for exactly one fill direction.
 
     ``source_side='A'`` accepts only ``status='仅A'`` and reads ``path_a`` /
@@ -83,6 +83,8 @@ def build_diff_fill_records(entries, source_root, target_root, source_side,
     source_key = 'path_' + side.lower()
     opposite_key = 'path_' + ('b' if side == 'A' else 'a')
     for index in indexes:
+        if cancelled():
+            raise InterruptedError('已取消补齐检查。')
         entry = entries[index]
         if not isinstance(entry, dict):
             raise FillSafetyError('无法读取比较结果，请重新比较。')
@@ -102,8 +104,7 @@ def build_diff_fill_records(entries, source_root, target_root, source_side,
             _source_info(source, path, snapshot)
             # Existing leaf entries are retained. Parent links or non-directory
             # components are rejected before a plan can enter the copy worker.
-            _check_chain(os.path.dirname(destination), allow_missing=True)
-            classification, reason = target_classification(target, relative)
+            classification, reason = target_classification(target, relative, strict_parent=True)
             # Keep separately named files on Windows case-sensitive folders.
             # Both paths come from the same validated root and relative name;
             # a platform-wide normcase would silently discard one of them.

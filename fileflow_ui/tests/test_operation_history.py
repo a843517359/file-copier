@@ -234,7 +234,11 @@ class OperationHistoryTests(unittest.TestCase):
             window._copy_records()
             self.assertTrue(self.app.clipboard().text().startswith('复制文件'))
             window.set_retry_handler(lambda task, rows: received.append((task, rows)))
-            window.retry_button.click()
+            with patch.object(window._store, 'get_task', wraps=window._store.get_task) as load_task, \
+                    patch.object(window._store, 'all_records', wraps=window._store.all_records) as load_rows:
+                window.retry_button.click()
+                load_task.assert_called_with(copy_id, include_records=False)
+                load_rows.assert_called_with(copy_id, status='失败')
             self.assertEqual(received[0][0]['kind'], '文件拷贝')
             self.assertEqual([row['status'] for row in received[0][1]], ['失败'])
             self.assertEqual(HistoryStore().get_task(copy_id)['kind'], '文件拷贝')

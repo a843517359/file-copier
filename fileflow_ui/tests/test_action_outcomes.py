@@ -11,12 +11,30 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from dedup import (DeleteThread, MoveThread, MultiDirDedupWindow,
                    MultiDirScanThread, DuplicateDialog)
 from rename import RenameThread, RenameWindow, RenameScanThread
+from operation_results import OperationResultsDialog
 
 
 class ActionOutcomeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_large_result_model_filters_and_retries_across_whole_report(self):
+        records = [dict(path=f'{i}.jpg', status='成功') for i in range(20000)]
+        records[-1]['status'] = '失败'
+        received = []
+        dialog = OperationResultsDialog('复制结果', records, retry_callback=received.extend)
+        try:
+            self.assertEqual(dialog.table.model().rowCount(), 20000)
+            dialog.filter_combo.setCurrentText('失败')
+            self.assertEqual(dialog.table.model().rowCount(), 1)
+            dialog._copy_records()
+            self.assertIn('19999.jpg', self.app.clipboard().text())
+            dialog.filter_combo.setCurrentText('成功')
+            dialog._retry()
+            self.assertEqual(received, [records[-1]])
+        finally:
+            dialog.close()
 
     def test_cancelled_delete_retains_unprocessed_and_never_permanently_deletes(self):
         files = [('first.txt', 3, 'source'), ('second.txt', 4, 'source')]

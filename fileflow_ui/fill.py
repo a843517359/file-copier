@@ -21,6 +21,7 @@ from recent_dirs import select_directory
 from theme import make_header, card, icon, style_table, attach_empty_state
 from utils import format_size
 from task_guard import reserve_paths, TaskConflictError
+from transfer_journal import TransferJournal
 
 MISSING = '缺失'
 EXISTS = '已存在'
@@ -126,11 +127,13 @@ def _source_info(source, path, expected=None):
     return info
 
 
-def target_classification(target_root, relative):
+def target_classification(target_root, relative, *, strict_parent=False):
     target = _joined(target_root, relative)
     try:
         _check_chain(os.path.dirname(target), allow_missing=True)
     except (OSError, FillSafetyError) as error:
+        if strict_parent:
+            raise
         return CONFLICT, str(error)
     if os.path.lexists(target):
         try:
@@ -368,6 +371,14 @@ class FillCopyThread(QThread):
         self.history_context = history_context
         self.operation_id = ''
         self.history_error = ''
+        self.journal = None
+        if history_context is not None:
+            options = {'source_dir': self.source, 'target_dir': self.target}
+            if history_context.get('source_side') in ('A', 'B'):
+                options['source_side'] = history_context['source_side']
+            self.journal = TransferJournal('目录补齐', source_dirs=[source], target_dir=target,
+                started_at=history_context.get('started_at'), parent_id=history_context.get('parent_id'),
+                options=options)
 
     def cancel(self):
         self._cancel.set()
@@ -375,6 +386,8 @@ class FillCopyThread(QThread):
     def run(self):
         try:
             with reserve_paths(read_paths=[self.source], write_paths=[self.target], owner='文件夹比较与补齐', operation='补齐文件'):
+                if self.journal:
+                    self.journal.begin(self.records)
                 self._run_reserved()
         except Exception as error:
             for entry in self.records:
@@ -399,6 +412,8 @@ class FillCopyThread(QThread):
                               reason='操作已取消。' if self._cancel.is_set() else
                               (describe_file_error(error) if isinstance(error, OSError) else str(error)))
             self.results.append(result)
+            if self.journal:
+                self.journal.record(result)
             self.file_result.emit(result)
             if result['status'] != '未处理':
                 handled += 1
@@ -412,44 +427,50 @@ class FillCopyThread(QThread):
             # queued completed signal is delivered.
             try:
                 from operation_history import record_operation
-                history_options = {'source_dir': self.source, 'target_dir': self.target}
-                if self.history_context.get('source_side') in ('A', 'B'):
-                    history_options['source_side'] = self.history_context['source_side']
                 self.operation_id = record_operation('目录补齐', self.results,
                     source_dirs=[self.source], target_dir=self.target,
                     cancelled=self._cancel.is_set(),
                     parent_id=self.history_context.get('parent_id'),
                     started_at=self.history_context.get('started_at'),
-                    options=history_options) or ''
+                    options=self.journal.metadata['options'], transfer_id=self.journal.id) or ''
                 if not self.operation_id:
                     self.history_error = '文件处理结果已生成，但操作历史未能保存。请检查软件数据文件夹是否允许写入。'
             except Exception as error:
                 self.history_error = '文件处理结果已生成，但操作记录未能保存。请检查软件数据文件夹是否允许写入。\n系统提示：' + str(error)
+            finally:
+                self.journal.close(saved=bool(self.operation_id))
 
 
-def build_fill_plan(source, target, records):
+def build_fill_plan(source, target, records, *, cancelled=lambda: False):
     source, target = validate_roots(source, target)
-    plan = dict(files=[dict(row) for row in records], destination=target, count=len(records),
-                total_bytes=0, required_bytes=0, existing_count=0, skipped_count=0,
-                hidden_selected=0, handle_conflicts=False, examples=[], errors=[],
-                free_bytes=None, invalid_records=[])
+    checked = []
     for row in records:
+        if cancelled():
+            raise InterruptedError('已取消补齐检查。')
+        result = dict(row)
         try:
             relative = validated_relative(row.get('relative_path', ''))
             origin, destination = _joined(source, relative), _joined(target, relative)
             info = _source_info(source, origin, row.get('source_snapshot'))
             classification, reason = target_classification(target, relative)
-            if classification == MISSING:
-                plan['total_bytes'] += info.st_size
-                plan['required_bytes'] += info.st_size
-            elif classification == EXISTS:
-                plan['skipped_count'] += 1
-            else:
-                plan['invalid_records'].append(reason)
-            if len(plan['examples']) < 20:
-                plan['examples'].append((origin, destination))
+            result.update(path=origin, target=destination, size=info.st_size,
+                          classification=classification, reason=reason)
         except (OSError, FillSafetyError) as error:
-            plan['invalid_records'].append(str(error))
+            result.update(classification=CONFLICT, reason=str(error))
+        checked.append(result)
+    return summarize_fill_plan(target, checked)
+
+
+def summarize_fill_plan(target, records):
+    """Use the observations from this preflight. Copy still validates each file."""
+    required = sum(row['size'] for row in records if row['classification'] == MISSING)
+    plan = dict(files=records, destination=target, count=len(records),
+                required_bytes=required, total_bytes=required, existing_count=0,
+                skipped_count=sum(row['classification'] == EXISTS for row in records),
+                hidden_selected=0, handle_conflicts=False,
+                examples=[(row.get('path', ''), row.get('target', '')) for row in records[:20]],
+                errors=[], free_bytes=None,
+                invalid_records=[row['reason'] for row in records if row['classification'] == CONFLICT])
     try:
         plan['free_bytes'] = available_space(target)
     except OSError as error:
@@ -458,35 +479,76 @@ def build_fill_plan(source, target, records):
     return plan
 
 
+def style_fill_button(button, source_label):
+    """Match the source folder's color in both the list and confirmation."""
+    button.setProperty('role', 'primary')
+    normal, hover, disabled, ink = (
+        ('#087F72', '#05695E', '#DEF0EC', '#547A74') if source_label == 'A' else
+        ('#3468C5', '#2858AC', '#E4ECFA', '#587098'))
+    button.setStyleSheet(
+        f'QPushButton[role="primary"] {{ background:{normal}; border-color:{normal}; color:white; }}'
+        f'QPushButton[role="primary"]:hover {{ background:{hover}; border-color:{hover}; }}'
+        f'QPushButton[role="primary"]:disabled {{ background:{disabled}; border-color:{disabled}; color:{ink}; }}')
+
+
 class FillPlanDialog(CopyPlanDialog):
     def __init__(self, plan, parent=None):
-        super().__init__(plan, parent)
+        # The fill scope distinguishes selected files from all filtered results.
+        # Only the former are necessarily checked, unlike a standard copy plan.
+        scope = plan.get('scope_description')
+        super().__init__(dict(plan, hidden_selected=0) if scope else plan, parent)
+        self.plan = plan
         source_label = plan.get('source_label', 'A')
         target_label = plan.get('target_label', 'B')
         self.setWindowTitle('FileFlow · 补齐前确认')
         self.confirm_button.setText(f'从 {source_label} 补到 {target_label}')
-        previous = self.layout().takeAt(0).widget()
-        previous.setParent(None)
-        previous.deleteLater()
+        style_fill_button(self.confirm_button, source_label)
+        for _ in range(2):
+            previous = self.layout().takeAt(0).widget()
+            previous.setParent(None)
+            previous.deleteLater()
         self.layout().insertWidget(0, make_header('补齐前确认', f'从 {source_label} 补到 {target_label}',
-            f'保留原文件夹结构，只复制缺少的文件。{source_label} 中的文件不变，{target_label} 已有内容全部保留。'))
-        summary = self.layout().itemAt(1).widget()
-        actual = max(0, plan['count'] - plan['skipped_count'] - len(plan['invalid_records']))
+            f'按原文件夹结构复制缺少的文件，{source_label} 中的文件不变。'
+            f'{target_label} 中同一位置已有文件或链接时会跳过，即使内容不同也不覆盖。'))
+        invalid = len(plan['invalid_records'])
+        actual = max(0, plan['count'] - plan['skipped_count'] - invalid)
         free = format_size(plan['free_bytes']) if plan['free_bytes'] is not None else '无法读取'
-        summary.setText(f"实际待补齐 {actual} 个文件 · {format_size(plan['required_bytes'])}"
-                        f"　｜　当前已存在跳过 {plan['skipped_count']} 项"
-                        f"　｜　无法执行 {len(plan['invalid_records'])} 项\n"
-                        f"预计写入 {format_size(plan['required_bytes'])}　｜　{target_label} 剩余空间 {free}")
-        note = QLabel(f'只复制 {source_label} 中有、{target_label} 中没有的文件。'
-                      f'{target_label} 中同一位置已有文件或链接时会跳过，即使内容不同也不覆盖。')
-        note.setWordWrap(True)
-        self.layout().insertWidget(1, note)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(8)
+        for name, value, color in [
+                ('实际待补齐', f'{actual:,} 个文件', '#087667' if source_label == 'A' else '#315FB8'),
+                ('预计写入', format_size(plan['required_bytes']), '#142B43'),
+                (f'{target_label} 剩余空间', free, '#142B43' if plan['enough_space'] else '#B04038'),
+                ('已存在，跳过', f"{plan['skipped_count']:,} 项", '#586D82'),
+                ('无法执行', f'{invalid:,} 项', '#B04038' if invalid else '#586D82')]:
+            tile, content = card('')
+            content.setContentsMargins(12, 10, 12, 10)
+            content.setSpacing(4)
+            caption = QLabel(name)
+            caption.setObjectName('muted')
+            number = QLabel(value)
+            number.setStyleSheet(f'color:{color}; font-size:16px; font-weight:600;')
+            content.addWidget(caption)
+            content.addWidget(number)
+            metrics.addWidget(tile, 1)
+        self.layout().insertLayout(1, metrics)
+        if scope:
+            note = QLabel('处理范围：' + scope)
+            note.setTextFormat(Qt.TextFormat.PlainText)
+            note.setWordWrap(True)
+            note.setStyleSheet('color:#455E76;')
+            if plan['hidden_selected']:
+                note.setStyleSheet('background:#FFF4E0; color:#804B06; padding:10px; border-radius:8px;')
+            self.layout().insertWidget(2, note)
+        table = self.findChild(QTableWidget)
+        table.setHorizontalHeaderLabels([f'{source_label}  ·  来源文件', f'{target_label}  ·  保存位置'])
         if plan['invalid_records']:
             issue = QLabel(f"{len(plan['invalid_records'])} 项当前无法执行，将在结果中记录为失败：\n" +
                            '\n'.join(plan['invalid_records'][:3]))
             issue.setWordWrap(True)
+            issue.setTextFormat(Qt.TextFormat.PlainText)
             issue.setStyleSheet('color:#B65349;')
-            self.layout().insertWidget(3, issue)
+            self.layout().insertWidget(3 if scope else 2, issue)
 
 
 class FillWindow(QMainWindow):

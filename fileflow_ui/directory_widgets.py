@@ -2,7 +2,10 @@
 import os
 
 from PyQt6.QtCore import Qt, QEvent, pyqtSignal
-from PyQt6.QtWidgets import QLabel, QLineEdit, QListWidget, QAbstractItemView
+from PyQt6.QtGui import QPainter
+from PyQt6.QtWidgets import (
+    QLabel, QLineEdit, QListWidget, QAbstractItemView, QStyle, QStyleOptionFrame,
+)
 
 
 def _directory_paths(mime, single=False):
@@ -148,7 +151,31 @@ class DirectoryListWidget(_DirectoryDropSurface, QListWidget):
         self.directories_dropped.emit(paths)
 
 
-class DirectoryLineEdit(_DirectoryDropSurface, QLineEdit):
+class PathLineEdit(QLineEdit):
+    """Preserve the drive and folder name visually, retaining native editing on focus."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.textChanged.connect(self.setToolTip)
+
+    def paintEvent(self, event):
+        if not self.text() or self.hasFocus() or self.hasSelectedText():
+            return super().paintEvent(event)
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        painter = QPainter(self)
+        self.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelLineEdit, option, painter, self)
+        self._draw_path(painter, option)
+        painter.end()
+
+    def _draw_path(self, painter, option):
+        box = self.style().subElementRect(QStyle.SubElement.SE_LineEditContents, option, self)
+        box.adjust(2, 0, -2, 0)
+        display = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideMiddle, box.width())
+        painter.setPen(option.palette.text().color())
+        painter.drawText(box, Qt.AlignmentFlag.AlignVCenter, display)
+
+
+class DirectoryLineEdit(_DirectoryDropSurface, PathLineEdit):
     """Read-only compatible directory target; controller owns replacement consent."""
     directory_dropped = pyqtSignal(str)
     drop_rejected = pyqtSignal(str)

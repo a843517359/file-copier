@@ -10,12 +10,13 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+from PyQt6 import sip
 from PyQt6.QtWidgets import (
     QMainWindow, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QLabel, QTableWidget, QTableWidgetItem, QHeaderView,
-    QCheckBox, QLineEdit, QMessageBox, QAbstractItemView,
+    QLineEdit, QMessageBox, QAbstractItemView,
     QComboBox, QMenu, QFileDialog, QProgressBar, QStatusBar,
-    QGroupBox, QFrame, QInputDialog, QScrollArea, QButtonGroup,
+    QGroupBox, QFrame, QInputDialog, QScrollArea, QButtonGroup, QSizePolicy,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont
@@ -24,6 +25,8 @@ from utils import format_size, format_count
 from recent_dirs import select_directory, remember_directory
 from app_runtime import cancel_and_wait_for_threads
 from theme import make_header, icon, style_table, attach_empty_state, card
+from directory_widgets import PathLineEdit
+from photo_preview import PHOTO_EXTENSIONS as _IMAGE_EXTENSIONS, attach_photo_previews
 from operation_results import (OperationResultsDialog, describe_file_error,
                                summarize_results)
 from operation_history import record_operation
@@ -31,11 +34,6 @@ from file_identity import (FileChangedError, snapshot_file, require_snapshot,
                            lookup_snapshot)
 
 # ── EXIF 支持 ─────────────────────────────────────────
-_IMAGE_EXTENSIONS = {
-    '.jpg', '.jpeg', '.tiff', '.tif', '.png', '.dng',
-    '.cr2', '.nef', '.arw', '.rw2', '.heic', '.webp',
-}
-
 # 支持的 EXIF 标签：展示名 → Pillow tag_id
 _EXIF_TAG_IDS = {
     'Make': 0x010F,
@@ -291,15 +289,12 @@ def extract_exif(filepath: str, tag_name: str,
         return ''
     try:
         from PIL import Image
-        img = Image.open(filepath)
-        exif = img.getexif()
-
-        # 优先查主 IFD
-        val = exif.get(tag_id)
-        if val is None:
-            # 再查 Exif 子 IFD（相机参数大多在此）
-            sub_ifd = exif.get_ifd(0x8769)
-            val = sub_ifd.get(tag_id) if sub_ifd else None
+        with Image.open(filepath) as img:
+            exif = img.getexif()
+            val = exif.get(tag_id)
+            if val is None:
+                sub_ifd = exif.get_ifd(0x8769)
+                val = sub_ifd.get(tag_id) if sub_ifd else None
         if val is None:
             return ''
 
@@ -316,14 +311,14 @@ def extract_exif(filepath: str, tag_name: str,
 
         num_val = _resolve_rational(val, tag_id)
         if num_val is not None:
-            if tag_id == 0x829D:  # FNumber → f/1.7
-                return f"f/{num_val:.1f}"
+            if tag_id == 0x829D:  # FNumber → f1.7
+                return f"f{num_val:.1f}"
             elif tag_id == 0x920A:  # FocalLength → 10mm
                 return f"{num_val:.0f}mm"
-            elif tag_id == 0x829A:  # ExposureTime → 1/30
+            elif tag_id == 0x829A:  # ExposureTime → 1-30
                 if num_val < 1:
                     denom = round(1 / num_val)
-                    return f"1/{denom}"
+                    return f"1-{denom}"
                 return f"{num_val:.1f}s"
             elif tag_id == 0x8827:  # ISOSpeedRatings → 1227
                 return f"{num_val:.0f}"
@@ -348,7 +343,47 @@ def extract_exif(filepath: str, tag_name: str,
 
 # ── 重命名规则引擎 ─────────────────────────────────────
 
-_PLACEHOLDER_RE = re.compile(r'\{(\w+)(?::([^}]+))?\}')
+_PLACEHOLDER_RE = re.compile(r'\{(\w+)(?::([^{}]*))?\}')
+_ILLEGAL_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_DEVICE_NAME = re.compile(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]', re.I)
+
+
+def _validate_leaf(name):
+    if not name or name.endswith((' ', '.')) or _ILLEGAL_NAME.search(name):
+        raise ValueError('请输入单个文件名，去掉斜杠、冒号等无效字符，名称末尾不能有空格或点。')
+    if _DEVICE_NAME.fullmatch(name.split('.', 1)[0].rstrip(' ')):
+        raise ValueError('这个名称由 Windows 保留，请换一个文件名。')
+    if len(name.encode('utf-16-le')) > 510:
+        raise ValueError('文件名过长，请缩短文字或序号位数。')
+    return name
+
+
+def _rename_target(source, target):
+    """Always build the final path in the observed source's own directory."""
+    parent = os.path.dirname(source)
+    if os.path.abspath(os.path.dirname(target)) != os.path.abspath(parent):
+        raise ValueError('改名只能在文件原来的文件夹内进行。请重新预览文件名。')
+    return os.path.join(parent, _validate_leaf(os.path.basename(target)))
+
+
+def _number_parts(params):
+    parts = [part.strip() for part in params.split(',')]
+    if len(parts) > 3 or any(not re.fullmatch(r'[+-]?[0-9]{1,255}', part) for part in parts):
+        raise ValueError('请填好序号的起点、步长和位数，例如 {num:1,1,3}。')
+    start = int(parts[0])
+    step = int(parts[1]) if len(parts) > 1 else 1
+    pad = int(parts[2]) if len(parts) > 2 else 1
+    if not 0 <= pad <= 255:
+        raise ValueError('序号位数应在 0 至 255 之间。')
+    return start, step, pad
+
+
+def _validate_number_rule(pattern):
+    for match in re.finditer(r'\{num(?=[:}]|$)', pattern):
+        field = _PLACEHOLDER_RE.match(pattern, match.start())
+        if field is None:
+            raise ValueError('请补全序号规则，例如 {num:1,1,3}。')
+        _number_parts(field.group(2) or '')
 
 
 def _index_to_letters(n: int) -> str:
@@ -382,10 +417,7 @@ def generate_rename_filename(pattern: str, filepath: str, index: int,
         mtime = os.path.getmtime(filepath)
 
     def _resolve_num(params: str) -> str:
-        parts = params.split(',')
-        start = int(parts[0]) if len(parts) > 0 else 0
-        step = int(parts[1]) if len(parts) > 1 else 1
-        pad = int(parts[2]) if len(parts) > 2 else 1
+        start, step, pad = _number_parts(params)
         value = start + (index - 1) * step if index > 0 else start
         return str(value).zfill(pad)
 
@@ -419,22 +451,24 @@ def generate_rename_filename(pattern: str, filepath: str, index: int,
         elif key == 'num':
             return _resolve_num(params)
         elif key == 'date':
-            return _resolve_date(params)
+            return _ILLEGAL_NAME.sub('-', _resolve_date(params))
         elif key == 'exif':
-            return _resolve_exif(params)
+            return _ILLEGAL_NAME.sub('-', _resolve_exif(params))
         elif key == 'video':
             # {video:Tag} 或 {video:Tag:format}
             parts = params.strip().split(':', 1)
             tag = parts[0]
             vfmt = parts[1] if len(parts) > 1 else ''
-            return extract_video_meta(filepath, tag, vfmt)
+            return _ILLEGAL_NAME.sub('-', extract_video_meta(filepath, tag, vfmt))
         else:
             return m.group(0)  # 不认识的原样保留
 
-    return _PLACEHOLDER_RE.sub(replacer, pattern)
+    if '{num' in pattern:
+        _validate_number_rule(pattern)
+    return _validate_leaf(_PLACEHOLDER_RE.sub(replacer, pattern))
 
 
-def preview_renames(files: list[tuple], pattern: str) -> list[tuple[str, str, str]]:
+def preview_renames(files: list[tuple], pattern: str, *, errors=None) -> list[tuple[str, str, str]]:
     """批量预览重命名结果。
 
     Args:
@@ -447,7 +481,13 @@ def preview_renames(files: list[tuple], pattern: str) -> list[tuple[str, str, st
     results = []
     for idx, (path, _, mtime) in enumerate(files, start=1):
         old_name = os.path.basename(path)
-        new_name = generate_rename_filename(pattern, path, idx, mtime)
+        try:
+            new_name = generate_rename_filename(pattern, path, idx, mtime)
+        except ValueError as error:
+            if errors is None:
+                raise
+            errors[path] = str(error)
+            new_name = ''
         results.append((path, old_name, new_name))
     return results
 
@@ -550,7 +590,7 @@ class RenameThread(QThread):
     def run(self):
         from task_guard import reserve_paths
         try:
-            roots = [os.path.dirname(path) for pair in self.rename_pairs for path in pair]
+            roots = [os.path.dirname(source) for source, _ in self.rename_pairs]
             with reserve_paths(write_paths=roots, operation=self.history_kind):
                 self._run_reserved()
         except Exception as error:
@@ -587,6 +627,7 @@ class RenameThread(QThread):
                 self._record(old_path, new_path, '未处理', '已取消，这个文件还没有改名')
                 continue
             try:
+                new_path = _rename_target(old_path, new_path)
                 if self.source_snapshots is not None:
                     observed = require_snapshot(old_path, lookup_snapshot(self.source_snapshots, old_path))
                 else:
@@ -611,6 +652,7 @@ class RenameThread(QThread):
                     continue
                 if observed is not None:
                     require_snapshot(old_path, observed)
+                _validate_leaf(os.path.basename(new_path))
                 committed_identity = ({key: value for key, value in observed.items() if key != 'ctime_ns'}
                                       if observed is not None else None)
                 os.rename(old_path, new_path)
@@ -628,6 +670,23 @@ class RenameThread(QThread):
                 errors.append(f"{os.path.basename(old_path)}: {reason}")
             self.progress.emit(i + 1, total)
 
+
+
+def _rename_section():
+    frame, layout = card('')
+    layout.setContentsMargins(16, 12, 16, 12)
+    layout.setSpacing(8)
+    return frame, layout
+
+
+def _rename_heading(row, title, glyph):
+    mark = QLabel()
+    mark.setPixmap(icon(glyph, '#087F72', 18).pixmap(18, 18))
+    row.addWidget(mark)
+    label = QLabel(title)
+    label.setObjectName('sectionTitle')
+    label.setMinimumWidth(66)
+    row.addWidget(label)
 
 
 # ── 预览对话框 ────────────────────────────────────────
@@ -648,7 +707,10 @@ class RenamePreviewDialog(QDialog):
         self.rename_dir = rename_dir
 
         self._preview_data: list[tuple[str, str, str]] = []  # (path, old, new)
-        self._checkboxes: list[tuple[int, QCheckBox]] = []
+        self._filter_mode = 'all'
+        self._name_errors = {}
+        self._selected_paths = set()
+        self._visible_paths = set()
 
         self.setWindowTitle("重命名预览 · FileFlow")
         self.setMinimumSize(940, 620)
@@ -659,30 +721,35 @@ class RenamePreviewDialog(QDialog):
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(16)
-        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(10)
+        layout.setContentsMargins(22, 16, 22, 14)
         layout.addWidget(make_header(
             "RENAME PREVIEW", "确认新文件名",
-            "对照原名和新名，勾选要改名的文件；这一步不会修改文件。", self))
+            "勾选要改名的文件。返回上一页点击「执行重命名」后，才会修改文件名。", self))
 
-        rule_card, rule_layout = card("当前重命名规则")
-        self.pattern_label = QLabel(self.pattern)
-        self.pattern_label.setWordWrap(True)
-        self.pattern_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse)
+        rule_card, rule_layout = _rename_section()
+        rule_row = QHBoxLayout()
+        rule_row.setSpacing(8)
+        _rename_heading(rule_row, "命名规则", "rename")
+        self.pattern_label = QLineEdit(self.pattern)
+        self.pattern_label.setReadOnly(True)
+        self.pattern_label.setCursorPosition(0)
+        self.pattern_label.setToolTip(self.pattern)
         self.pattern_label.setStyleSheet(
-            "font-family: Consolas, 'Microsoft YaHei UI'; font-size: 15px;"
-            "font-weight: 600; color: #147D70; padding: 6px 0;")
-        rule_layout.addWidget(self.pattern_label)
+            "font-family: Consolas, 'Microsoft YaHei UI'; font-size: 14px;"
+            "font-weight: 600; color: #086F64; background: #F2FAF8; border-color: #D2EBE6;")
+        rule_row.addWidget(self.pattern_label, 1)
+        rule_layout.addLayout(rule_row)
         layout.addWidget(rule_card)
 
-        table_card, table_layout = card("重命名清单")
+        table_card, table_layout = _rename_section()
         top = QHBoxLayout()
         top.setSpacing(8)
+        _rename_heading(top, "改名清单", "files")
         self.summary_label = QLabel("")
-        self.summary_label.setStyleSheet("color: #526579;")
-        top.addWidget(self.summary_label)
-        top.addStretch()
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setObjectName("muted")
+        top.addWidget(self.summary_label, 1)
         self.filter_all_btn = QPushButton("全部")
         top.addWidget(self.filter_all_btn)
         self.filter_changed_btn = QPushButton("名称会改变")
@@ -695,9 +762,6 @@ class RenamePreviewDialog(QDialog):
                        self.filter_conflict_btn):
             button.setMinimumWidth(76)
             button.setCheckable(True)
-            button.setStyleSheet(
-                "QPushButton:checked { background: #E8F5F1;"
-                "color: #147D70; border-color: #B8DCD4; }")
         self._filter_group = QButtonGroup(self)
         self._filter_group.setExclusive(True)
         for button in (self.filter_all_btn, self.filter_changed_btn,
@@ -730,6 +794,8 @@ class RenamePreviewDialog(QDialog):
             4, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(4, 172)
         style_table(self.table)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        attach_photo_previews(self.table, 1, lambda row: self.table.item(row, 1).toolTip())
         self.table.setSortingEnabled(True)
         attach_empty_state(self.table, "没有符合条件的文件",
                            "选择「全部」查看完整的重命名清单。", "rename")
@@ -739,23 +805,20 @@ class RenamePreviewDialog(QDialog):
         # ─── 底部 ───
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn = QPushButton("勾选显示项")
         bottom.addWidget(self.select_all_btn)
-        self.deselect_all_btn = QPushButton("取消全选")
+        self.deselect_all_btn = QPushButton("取消勾选显示项")
         bottom.addWidget(self.deselect_all_btn)
         bottom.addStretch()
         cancel_btn = QPushButton("取消")
         cancel_btn.setMinimumWidth(88)
         bottom.addWidget(cancel_btn)
-        apply_btn = QPushButton("确认选择")
+        self.apply_btn = apply_btn = QPushButton("确认选择")
         apply_btn.setIcon(icon("check", "#FFFFFF"))
         apply_btn.setMinimumWidth(138)
         apply_btn.setProperty("role", "primary")
         bottom.addWidget(apply_btn)
         layout.addLayout(bottom)
-        hint = QLabel("这一步只选择文件。返回重命名窗口后，点击「执行重命名」才会更改文件名。")
-        hint.setStyleSheet("color: #708392; font-size: 12px;")
-        layout.addWidget(hint)
 
         # 信号
         self.filter_all_btn.clicked.connect(
@@ -770,143 +833,134 @@ class RenamePreviewDialog(QDialog):
         apply_btn.clicked.connect(self._on_apply)
 
     def _populate_table(self):
-        """生成预览数据并填充表格"""
-        self._preview_data = preview_renames(self.files, self.pattern)
-        self._refresh_table(self._preview_data)
+        self._preview_data = preview_renames(self.files, self.pattern, errors=self._name_errors)
+        metadata = {path: (size, mtime) for path, size, mtime in self.files}
+        self._selected_paths = set(metadata)
+        self._visible_paths = set(metadata)
+        self._changed_paths = set()
+        targets = {}
+        for path, old_name, new_name in self._preview_data:
+            if path in self._name_errors:
+                continue
+            if old_name != new_name:
+                self._changed_paths.add(path)
+            key = os.path.normcase(os.path.join(os.path.dirname(path), new_name))
+            targets.setdefault(key, []).append(path)
+        self._conflict_paths = {path for paths in targets.values() if len(paths) > 1 for path in paths}
 
-    def _refresh_table(self, data: list[tuple[str, str, str]]):
-        """用指定数据刷新表格"""
         self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(data))
-
-        # 检测冲突
-        new_name_counts: dict[str, int] = {}
-        for _, _, new_name in data:
-            new_name_counts[new_name] = new_name_counts.get(new_name, 0) + 1
-
-        conflict_color = QBrush(QColor(255, 220, 220))
-        changed_count = 0
-        conflict_count = 0
-
-        for row, (path, old_name, new_name) in enumerate(data):
-            # 勾选
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(
-                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk_item.setCheckState(Qt.CheckState.Checked)
-            # 表格排序后行号会改变，源路径必须跟随单元格移动。
-            chk_item.setData(Qt.ItemDataRole.UserRole, path)
-            self.table.setItem(row, 0, chk_item)
-
-            # 原名
+        self.table.setRowCount(len(self._preview_data))
+        for row, (path, old_name, new_name) in enumerate(self._preview_data):
+            checkbox = QTableWidgetItem()
+            checkbox.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            checkbox.setData(Qt.ItemDataRole.UserRole, path)
+            checkbox.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, checkbox)
             old_item = QTableWidgetItem(old_name)
             old_item.setToolTip(path)
             self.table.setItem(row, 1, old_item)
 
-            # 新名
-            new_item = QTableWidgetItem(new_name)
-            new_item.setToolTip(path)
-            self.table.setItem(row, 2, new_item)
-
-            # 检查是否变更
-            is_changed = (old_name != new_name)
-            if is_changed:
-                changed_count += 1
-
-            # 检查冲突
-            is_conflict = (new_name_counts.get(new_name, 0) > 1)
-            if is_conflict:
-                conflict_count += 1
-                for col in range(5):
-                    cell = self.table.item(row, col)
-                    if cell:
-                        cell.setBackground(conflict_color)
-
-            # 大小
-            size = 0
-            for fp, sz, _ in self.files:
-                if fp == path:
-                    size = sz
-                    break
+            problem = self._name_errors.get(path)
+            name_item = QTableWidgetItem('名称无效' if problem else new_name)
+            if problem or path in self._conflict_paths:
+                name_item.setForeground(QBrush(QColor('#A1463A')))
+            elif path in self._changed_paths:
+                name_item.setForeground(QBrush(QColor('#087468')))
+            name_item.setToolTip(problem or os.path.join(os.path.dirname(path), new_name))
+            self.table.setItem(row, 2, name_item)
+            size, mtime = metadata[path]
             size_item = QTableWidgetItem(format_size(size))
-            size_item.setTextAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row, 3, size_item)
-
-            # 修改日期
-            mtime = 0
-            for fp, _, mt in self.files:
-                if fp == path:
-                    mtime = mt
-                    break
-            date_str = datetime.fromtimestamp(mtime).strftime(
-                '%Y-%m-%d %H:%M')
-            date_item = QTableWidgetItem(date_str)
-            self.table.setItem(row, 4, date_item)
-
+            self.table.setItem(row, 4, QTableWidgetItem(datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M')))
         self.table.setSortingEnabled(True)
-        self.summary_label.setText(
-            f"{len(data)} 个文件"
-            + (f" · {changed_count} 个名称会改变" if changed_count else "")
-            + (f" · {conflict_count} 个新名称重复" if conflict_count else ""))
+        self.table.itemChanged.connect(self._selection_changed)
+        self.table.model().layoutChanged.connect(self._restore_filter_after_sort)
+        self._update_summary()
+
+    def _selection_changed(self, item):
+        if item.column() == 0:
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._selected_paths.add(path)
+            else:
+                self._selected_paths.discard(path)
+            self._update_summary()
+
+    def _update_summary(self):
+        selected = len(self._selected_paths)
+        hidden = len(self._selected_paths - self._visible_paths)
+        invalid = len(self._selected_paths.intersection(self._name_errors))
+        message = f'显示 {len(self._visible_paths)} / {len(self._preview_data)} 个文件 · 已勾选 {selected} 个'
+        if hidden:
+            message += f'（含隐藏的 {hidden} 个）'
+        if invalid:
+            message += f' · {invalid} 个名称无效，请修改规则或取消勾选'
+        self.summary_label.setText(message)
+        self.apply_btn.setEnabled(selected > 0 and not invalid)
+
+    def _restore_filter_after_sort(self, *_):
+        if self._filter_mode != 'all':
+            self._filter_rows(self._filter_mode)
 
     def _filter_rows(self, mode: str):
-        """筛选表格行"""
-        if mode == "all":
-            self._refresh_table(self._preview_data)
-        elif mode == "changed":
-            filtered = [(p, o, n) for p, o, n in self._preview_data if o != n]
-            self._refresh_table(filtered)
-        elif mode == "conflict":
-            names = [n for _, _, n in self._preview_data]
-            name_counts = {}
-            for n in names:
-                name_counts[n] = name_counts.get(n, 0) + 1
-            filtered = [(p, o, n) for p, o, n in self._preview_data
-                        if name_counts.get(n, 0) > 1]
-            self._refresh_table(filtered)
+        self._filter_mode = mode
+        self._visible_paths = {'all': {p for p, _, _ in self._preview_data},
+                               'changed': self._changed_paths, 'conflict': self._conflict_paths}[mode]
+        for row in range(self.table.rowCount()):
+            path = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            self.table.setRowHidden(row, path not in self._visible_paths)
+        self._update_summary()
 
     def _set_all(self, checked: bool):
-        for row in range(self.table.rowCount()):
-            chk = self.table.item(row, 0)
-            if chk:
-                chk.setCheckState(
-                    Qt.CheckState.Checked if checked
-                    else Qt.CheckState.Unchecked)
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                if not self.table.isRowHidden(row):
+                    self.table.item(row, 0).setCheckState(
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        finally:
+            self.table.blockSignals(False)
+        if checked:
+            self._selected_paths.update(self._visible_paths)
+        else:
+            self._selected_paths.difference_update(self._visible_paths)
+        self._update_summary()
 
     def _on_apply(self):
-        """检查冲突并确认应用"""
+        """Preview sort determines display order; filters only affect visibility."""
         conflict_count = 0
         checked_pairs = []
-
+        if self._selected_paths.intersection(self._name_errors):
+            QMessageBox.warning(self, '请检查新文件名', '已勾选的文件中有无效名称。请返回修改规则，或取消勾选这些文件。')
+            return
         for row in range(self.table.rowCount()):
-            chk = self.table.item(row, 0)
-            if chk and chk.checkState() == Qt.CheckState.Checked:
-                path = chk.data(Qt.ItemDataRole.UserRole)
-                new_item = self.table.item(row, 2)
-                if path and new_item is not None:
-                    new_name = new_item.text()
-                    checked_pairs.append((path, os.path.join(
-                        os.path.dirname(path), new_name)))
+            path = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            if path in self._selected_paths:
+                name = self.table.item(row, 2).text()
+                checked_pairs.append((path, os.path.join(os.path.dirname(path), name)))
 
         if not checked_pairs:
             QMessageBox.warning(self, "请先选择文件", "请勾选需要改名的文件，再点击「确认选择」。")
             return
 
         # 检测冲突
-        new_names = [new for _, new in checked_pairs]
+        new_names = [os.path.normcase(new) for _, new in checked_pairs]
         new_name_set = set()
         for n in new_names:
             if n in new_name_set:
                 conflict_count += 1
             new_name_set.add(n)
 
+        selection = f'已选 {len(checked_pairs)} 个文件'
+        hidden = len(self._selected_paths - self._visible_paths)
+        if hidden:
+            selection += f'，其中 {hidden} 个被当前筛选隐藏'
         if conflict_count > 0:
             reply = QMessageBox.question(
                 self, "确认这份清单",
                 f"清单里有 {conflict_count} 处新名称重复。执行时遇到同名文件，会自动加 _1、_2 等序号。\n\n"
-                f"已选 {len(checked_pairs)} 个文件。确认后返回重命名窗口，还需点击「执行重命名」才会改名。\n\n"
+                f"{selection}。确认后返回重命名窗口，还需点击「执行重命名」才会改名。\n\n"
                 f"使用这份清单吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
@@ -915,7 +969,7 @@ class RenamePreviewDialog(QDialog):
         else:
             reply = QMessageBox.question(
                 self, "确认这份清单",
-                f"已选 {len(checked_pairs)} 个文件。\n\n"
+                f"{selection}。\n\n"
                 f"确认后返回重命名窗口，还需点击「执行重命名」才会改名。\n\n"
                 f"使用这份清单吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -949,6 +1003,8 @@ class RenameWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("批量重命名 · FileFlow")
+        from task_center import track
+        track(self, '批量重命名')
         self.setMinimumSize(1060, 760)
         self.resize(1180, 860)
 
@@ -982,23 +1038,21 @@ class RenameWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(16)
-        main_layout.setContentsMargins(24, 20, 24, 16)
+        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(22, 16, 22, 14)
 
-        header_row = QHBoxLayout()
-        header_row.addWidget(make_header(
+        main_layout.addWidget(make_header(
             "FILEFLOW / RENAME", "批量重命名",
-            "选择文件夹、设置新名称，预览确认后再批量改名。", self), 1)
-        main_layout.addLayout(header_row)
+            "扫描文件夹，设置命名规则，再预览并勾选要改名的文件。", self))
 
         # ─── 目录选择 ───
-        dir_group, dir_layout = card("01  选择文件夹")
+        dir_group, dir_layout = _rename_section()
         dir_row = QHBoxLayout()
-        dir_row.setSpacing(10)
-        self.dir_edit = QLineEdit()
+        dir_row.setSpacing(8)
+        _rename_heading(dir_row, "文件夹", "folder")
+        self.dir_edit = PathLineEdit()
         self.dir_edit.setPlaceholderText("选择要重命名的文件夹…")
         self.dir_edit.setReadOnly(True)
-        self.dir_edit.setMinimumHeight(38)
         dir_row.addWidget(self.dir_edit, stretch=1)
         self.dir_btn = QPushButton("选择文件夹")
         self.dir_btn.setIcon(icon("folder"))
@@ -1013,21 +1067,22 @@ class RenameWindow(QMainWindow):
         main_layout.addWidget(dir_group)
 
         # ─── 重命名规则 ───
-        rule_group, rule_layout = card("02  设置重命名规则")
-        rule_layout.setSpacing(10)
+        rule_group, rule_layout = _rename_section()
 
         # 格式行
         fmt_row = QHBoxLayout()
-        fmt_row.setSpacing(10)
+        fmt_row.setSpacing(8)
+        _rename_heading(fmt_row, "命名规则", "rename")
         self.pattern_edit = QLineEdit()
         self.pattern_edit.setPlaceholderText(
-            "例如：旅行_{idx}{ext} → 旅行_001.jpg；点击下方按钮加入文件信息")
-        self.pattern_edit.setMinimumHeight(40)
+            "如 旅行_{idx}{ext} → 旅行_001.jpg")
         self.pattern_edit.setStyleSheet(
-            "font-family: Consolas, 'Microsoft YaHei UI'; font-size: 14px;")
+            "QLineEdit {font-family: Consolas, 'Microsoft YaHei UI'; font-size: 14px;}"
+            "QLineEdit:enabled {color: #086F64; background: #F6FCFA;}"
+            "QLineEdit:focus {background: #FFFFFF;}")
         fmt_row.addWidget(self.pattern_edit, stretch=1)
         self.help_btn = QPushButton("规则示例")
-        self.help_btn.setMinimumWidth(100)
+        self.help_btn.setMinimumWidth(112)
         self.help_btn.setToolTip("查看如何组合固定文字、序号和文件信息，以及改名后的示例。")
         fmt_row.addWidget(self.help_btn)
         rule_layout.addLayout(fmt_row)
@@ -1035,8 +1090,9 @@ class RenameWindow(QMainWindow):
         # 占位符按钮栏
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        insert_label = QLabel("加入文件信息")
-        insert_label.setStyleSheet("color: #708392; font-size: 12px;")
+        insert_label = QLabel("插入信息")
+        insert_label.setObjectName("muted")
+        insert_label.setMinimumWidth(92)
         btn_row.addWidget(insert_label)
 
         self.btn_name = QPushButton("文件名")
@@ -1071,10 +1127,10 @@ class RenameWindow(QMainWindow):
         date_formats = [
             ("年-月-日，如 2026-10-22", "%Y-%m-%d"),
             ("年月日，如 20261022", "%Y%m%d"),
-            ("日期和时间，如 2026-10-22 14:30:05", "%Y-%m-%d %H:%M:%S"),
+            ("日期和时间，如 2026-10-22 14-30-05", "%Y-%m-%d %H-%M-%S"),
             ("年月日时分秒，如 20261022143005", "%Y%m%d%H%M%S"),
             ("月-日，如 10-22", "%m-%d"),
-            ("时:分:秒，如 14:30:05", "%H:%M:%S"),
+            ("时-分-秒，如 14-30-05", "%H-%M-%S"),
         ]
         for label, fmt in date_formats:
             placeholder = f"{{date:{fmt}}}"
@@ -1103,8 +1159,13 @@ class RenameWindow(QMainWindow):
         for button in (self.btn_name, self.btn_ext, self.btn_parent,
                        self.btn_index, self.btn_date, self.btn_exif,
                        self.btn_video):
-            button.setMinimumHeight(32)
-            button.setMinimumWidth(86)
+            button.setStyleSheet(
+                "QPushButton:enabled {color: #335A8B; background: #F2F6FC; border-color: #DFE8F5;}"
+                "QPushButton:hover, QPushButton:focus {background: #E7EFFA; border-color: #9DB9E1;}"
+                "QPushButton:pressed {background: #DAE8FA;}"
+                "QPushButton::menu-indicator {subcontrol-origin: padding;"
+                "subcontrol-position: center right; right: 6px;}"
+                + ("QPushButton {padding-right: 22px;}" if button.menu() else ""))
         btn_row.addStretch()
         rule_layout.addLayout(btn_row)
 
@@ -1112,10 +1173,11 @@ class RenameWindow(QMainWindow):
         text_row = QHBoxLayout()
         text_row.setSpacing(8)
         text_label = QLabel("固定文字")
-        text_label.setStyleSheet("color: #708392; font-size: 12px;")
+        text_label.setObjectName("muted")
+        text_label.setMinimumWidth(92)
         text_row.addWidget(text_label)
         self.text_input = QLineEdit()
-        self.text_input.setPlaceholderText("如：旅行_、备份_；点击「插入文本」加入规则的光标位置")
+        self.text_input.setPlaceholderText("如 旅行_ 或 备份_，插入到命名规则的光标位置")
         text_row.addWidget(self.text_input, 1)
         self.btn_text_insert = QPushButton("插入文本")
         self.btn_text_insert.setIcon(icon("plus"))
@@ -1126,17 +1188,21 @@ class RenameWindow(QMainWindow):
         main_layout.addWidget(rule_group)
 
         # ─── 文件清单与排序 ───
-        table_card, table_layout = card("03  检查新文件名")
-        table_layout.setSpacing(10)
+        table_card, table_layout = _rename_section()
         sort_row = QHBoxLayout()
         sort_row.setSpacing(8)
+        _rename_heading(sort_row, "文件清单", "files")
         self.summary_label = QLabel("尚未扫描")
-        self.summary_label.setStyleSheet("color: #526579;")
+        self.summary_label.setObjectName("muted")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setMinimumWidth(68)
         sort_row.addWidget(self.summary_label)
         self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setStyleSheet("color: #147D70; font-size: 12px;")
-        sort_row.addWidget(self.status_label)
-        sort_row.addStretch()
+        sort_row.addWidget(self.status_label, 1)
         sort_row.addWidget(QLabel("文件排序"))
         self.sort_combo = QComboBox()
         self.sort_combo.addItems([
@@ -1182,14 +1248,16 @@ class RenameWindow(QMainWindow):
         self.table.setColumnWidth(3, 172)
         self.table.horizontalHeader().setMinimumSectionSize(90)
         style_table(self.table)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        attach_photo_previews(self.table, 0, lambda row: self.table.item(row, 0).toolTip())
         self.table.setSortingEnabled(False)  # 自己管理排序
         self.table.setContextMenuPolicy(
             Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(
             self._on_table_context_menu)
         self.table.doubleClicked.connect(self._on_table_double_click)
-        attach_empty_state(self.table, "先扫描要改名的文件",
-                           "选择文件夹并扫描，再设置规则。预览确认后，点击「执行重命名」才会改名。", "rename")
+        attach_empty_state(self.table, "等待扫描文件",
+                           "扫描后，可以在这里对照原名和新名称。", "rename")
         table_layout.addWidget(self.table, stretch=1)
         main_layout.addWidget(table_card, stretch=1)
 
@@ -1201,12 +1269,14 @@ class RenameWindow(QMainWindow):
         self.undo_btn.setEnabled(False)
         bottom.addWidget(self.undo_btn)
         self.results_btn = QPushButton('查看上次结果')
+        self.results_btn.setProperty('role', 'ghost')
         self.results_btn.setEnabled(False)
         self.results_btn.clicked.connect(self._show_rename_results)
         bottom.addWidget(self.results_btn)
         bottom.addStretch()
         self.preview_btn = QPushButton("预览重命名")
-        self.preview_btn.setIcon(icon("search"))
+        self.preview_btn.setIcon(icon("search", "#087F72"))
+        self.preview_btn.setProperty("role", "tint")
         self.preview_btn.setMinimumWidth(144)
         self.preview_btn.setEnabled(False)
         bottom.addWidget(self.preview_btn)
@@ -1242,14 +1312,14 @@ class RenameWindow(QMainWindow):
         # DateTimeOriginal 带日期格式级联
         date_menu = shoot_menu.addMenu("拍摄时间")
         date_formats = [
-            ("默认 (2026-03-22 17:02:51)", "{exif:DateTimeOriginal}"),
+            ("默认 (2026-03-22 17-02-51)", "{exif:DateTimeOriginal}"),
             ("年月日 (20260322)", "{exif:DateTimeOriginal:%Y%m%d}"),
             ("年-月-日 (2026-03-22)", "{exif:DateTimeOriginal:%Y-%m-%d}"),
             ("年月日时分秒 (20260322170251)", "{exif:DateTimeOriginal:%Y%m%d%H%M%S}"),
-            ("年-月-日 时:分:秒", "{exif:DateTimeOriginal:%Y-%m-%d %H:%M:%S}"),
-            ("年-月-日 时:分", "{exif:DateTimeOriginal:%Y-%m-%d %H:%M}"),
-            ("月-日 时:分", "{exif:DateTimeOriginal:%m-%d %H:%M}"),
-            ("时:分:秒", "{exif:DateTimeOriginal:%H:%M:%S}"),
+            ("年-月-日 时-分-秒", "{exif:DateTimeOriginal:%Y-%m-%d %H-%M-%S}"),
+            ("年-月-日 时-分", "{exif:DateTimeOriginal:%Y-%m-%d %H-%M}"),
+            ("月-日 时-分", "{exif:DateTimeOriginal:%m-%d %H-%M}"),
+            ("时-分-秒", "{exif:DateTimeOriginal:%H-%M-%S}"),
         ]
         for label, placeholder in date_formats:
             action = date_menu.addAction(label)
@@ -1274,9 +1344,9 @@ class RenameWindow(QMainWindow):
         # 时长
         dur_menu = self.video_menu.addMenu("视频时长")
         dur_formats = [
-            ("默认 (2.1s 或 1:30)", "{video:Duration}"),
-            ("时:分:秒 (1:30:00)", "{video:Duration:%H:%M:%S}"),
-            ("分:秒 (90:00)", "{video:Duration:%M:%S}"),
+            ("默认 (2.1s 或 1-30)", "{video:Duration}"),
+            ("时-分-秒 (1-30-00)", "{video:Duration:%H-%M-%S}"),
+            ("分-秒 (30-00)", "{video:Duration:%M-%S}"),
             ("秒数 (5400s)", "{video:Duration:%s}"),
         ]
         for label, placeholder in dur_formats:
@@ -1287,10 +1357,10 @@ class RenameWindow(QMainWindow):
         # 创建时间
         time_menu = self.video_menu.addMenu("视频创建时间")
         time_formats = [
-            ("默认 (2026-03-13 11:36:58)", "{video:CreationTime}"),
+            ("默认 (2026-03-13 11-36-58)", "{video:CreationTime}"),
             ("年月日 (20260313)", "{video:CreationTime:%Y%m%d}"),
             ("年-月-日 (2026-03-13)", "{video:CreationTime:%Y-%m-%d}"),
-            ("年-月-日 时:分:秒", "{video:CreationTime:%Y-%m-%d %H:%M:%S}"),
+            ("年-月-日 时-分-秒", "{video:CreationTime:%Y-%m-%d %H-%M-%S}"),
         ]
         for label, placeholder in time_formats:
             action = time_menu.addAction(label)
@@ -1368,7 +1438,7 @@ class RenameWindow(QMainWindow):
 
     def _plan_context(self):
         return (os.path.normcase(os.path.abspath(self.dir_edit.text().strip())),
-                self.pattern_edit.text().strip(), self.sort_combo.currentIndex(),
+                self.pattern_edit.text(), self.sort_combo.currentIndex(),
                 self._plan_revision)
 
     def _invalidate_rename_plan(self, message='设置已改变，请重新预览并确认要改名的文件。'):
@@ -1549,32 +1619,49 @@ class RenameWindow(QMainWindow):
     def _on_pattern_changed(self, _text: str):
         """格式编辑框内容变化时实时刷新预览列"""
         self._invalidate_rename_plan()
-        if self.rename_files:
-            self._refresh_preview_column()
+        self._refresh_preview_column()
 
     def _refresh_preview_column(self):
         """根据当前格式刷新预览列（最多前 PREVIEW_LIMIT 个文件）"""
-        pattern = self.pattern_edit.text().strip()
+        pattern = self.pattern_edit.text()
         limit = min(len(self.rename_files), self._PREVIEW_LIMIT)
         truncated = len(self.rename_files) > self._PREVIEW_LIMIT
 
-        if not pattern:
+        try:
+            _validate_number_rule(pattern)
+            rule_error = ''
+        except ValueError as error:
+            rule_error = str(error)
+        self.preview_btn.setEnabled(bool(limit and pattern.strip() and not rule_error)
+                                    and not self._task_is_busy())
+        if not pattern.strip() or rule_error:
             # 清空预览列
-            for row in range(self.table.rowCount()):
+            for row in range(limit):
                 item = self.table.item(row, 1)
                 if item:
                     item.setText("")
-            self.status_label.setText("")
+                    item.setToolTip("")
+            self.status_label.setText(rule_error)
+            self.status_label.setStyleSheet('color: #A1463A; font-size: 12px;')
+            self.status_label.setToolTip(rule_error)
             return
 
+        invalid_count = 0
         for i in range(limit):
             path, size, mtime = self.rename_files[i]
             if i < self.table.rowCount():
                 item = self.table.item(i, 1)
                 if item:
-                    new_name = generate_rename_filename(
-                        pattern, path, i + 1, mtime)
+                    try:
+                        new_name = generate_rename_filename(pattern, path, i + 1, mtime)
+                    except ValueError as error:
+                        invalid_count += 1
+                        item.setText('名称无效')
+                        item.setToolTip(str(error))
+                        item.setForeground(QBrush(QColor('#A1463A')))
+                        continue
                     item.setText(new_name)
+                    item.setToolTip(new_name)
 
                     # 高亮变更
                     old_name = os.path.basename(path)
@@ -1583,13 +1670,13 @@ class RenameWindow(QMainWindow):
                     else:
                         item.setForeground(QBrush(QColor("#708392")))
 
-        # 超出部分清空
-        for i in range(limit, self.table.rowCount()):
-            item = self.table.item(i, 1)
-            if item:
-                item.setText("")
-
         msg = f"预览前 {limit} 个新名称" if truncated else "新名称预览"
+        if not limit:
+            msg = ''
+        if invalid_count:
+            msg += f' · {invalid_count} 个名称无效，请查看对应行'
+        self.status_label.setStyleSheet('color: %s; font-size: 12px;' %
+                                       ('#A1463A' if invalid_count else '#147D70'))
         self.status_label.setText(msg)
         self.status_label.setToolTip('这里只预览前 %d 个新名称。点击「预览重命名」可检查全部文件；此处不会修改文件名。' % limit
                                      if truncated else '这里只显示改名后的样子，尚未修改文件名。')
@@ -1638,22 +1725,27 @@ class RenameWindow(QMainWindow):
     def _open_preview(self):
         if not self.rename_files or self._task_is_busy() or getattr(self, '_closing', False):
             return
-        pattern = self.pattern_edit.text().strip()
-        if not pattern:
+        pattern = self.pattern_edit.text()
+        if not pattern.strip():
             QMessageBox.warning(self, "请先设置规则", "请输入重命名规则，或点击文件信息按钮组合新名称，再查看预览。")
             return
 
         context = self._plan_context()
         dialog = RenamePreviewDialog(
             self.rename_files, pattern, self.target_dir, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        result = dialog.exec()
+        if getattr(self, '_closing', False) or sip.isdeleted(dialog):
+            return
+        pairs = dialog.get_rename_pairs() if result == QDialog.DialogCode.Accepted else []
+        dialog.deleteLater()
+        if result == QDialog.DialogCode.Accepted:
             if self._task_is_busy() or getattr(self, '_closing', False):
                 return
             if context != self._plan_context():
                 self._invalidate_rename_plan()
                 QMessageBox.warning(self, '请重新预览', '文件夹、排序或规则已经改变，请重新检查预览后再执行。')
                 return
-            self.rename_pending = dialog.get_rename_pairs()
+            self.rename_pending = pairs
             self._confirmed_plan_context = context
             self._pending_operation_kind = '批量重命名'
             self._retrying_rename = False
@@ -1696,10 +1788,15 @@ class RenameWindow(QMainWindow):
             path: lookup_snapshot(snapshots, path) for path, _ in self.rename_pending}
         self.rename_thread.history_parent_id = history_parent
         self.rename_thread.progress.connect(self._on_rename_progress)
-        self.rename_thread.current_file.connect(
-            lambda name: self.status_label.setText(f"已重命名: {name}"))
+        self.rename_thread.current_file.connect(self._show_renamed_file)
         self.rename_thread.finished.connect(self._on_rename_finished)
         self.rename_thread.start()
+
+    def _show_renamed_file(self, name):
+        label = self.status_label
+        label.setToolTip(name)
+        label.setText(label.fontMetrics().elidedText(
+            f"已重命名  {name}", Qt.TextElideMode.ElideMiddle, max(40, label.width() - 4)))
 
     def _show_rename_results(self):
         if self.last_operation_results:
@@ -1799,6 +1896,9 @@ class RenameWindow(QMainWindow):
         self.results_btn.setEnabled(bool(self.last_operation_results))
         self.undo_btn.setEnabled(bool(self.rename_history))
         summary = summarize_results(self.last_operation_results, cancelled)
+        from task_center import remember_result
+        remember_result(getattr(thread, 'history_kind', '批量重命名'), self._last_history_id,
+                        summary, self.target_dir)
         if getattr(thread, 'history_error', ''):
             summary += '；没有保存到操作历史，原因见提示。'
             self.summary_label.setToolTip(thread.history_error)
@@ -1848,6 +1948,7 @@ class RenameWindow(QMainWindow):
         records = []
         for old_path, new_path in reversed(self.rename_history):
             try:
+                old_path = _rename_target(new_path, old_path)
                 observed = require_snapshot(new_path, self._undo_snapshots.get(new_path))
                 if os.path.lexists(old_path) and not _same_rename_path(new_path, old_path):
                     raise FileExistsError('原文件名已被另一个文件或文件夹使用，本次没有撤销。请先处理同名文件后再试：' + old_path)

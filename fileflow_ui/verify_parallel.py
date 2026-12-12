@@ -13,6 +13,7 @@ os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 os.environ['FILE_COPY_TOOL_DATA_DIR'] = str(QA / 'data')
 os.environ['FILE_COPY_TOOL_SETTINGS_PATH'] = str(QA / 'settings.ini')
 
+from PyQt6 import sip
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 import dedup
@@ -144,7 +145,8 @@ def main():
     finally:
         release_reads.set()
         for window in windows:
-            window.close()
+            if not sip.isdeleted(window):
+                window.close()
         parent.close()
         app.processEvents()
     print('PASS: two real Qt windows concurrently compare overlapping roots; conflicting cleanup is blocked;')

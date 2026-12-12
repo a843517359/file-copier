@@ -106,6 +106,42 @@ class MergedDiffTests(unittest.TestCase):
         self.assertEqual(window._fill_candidate_indexes('A'), [])
         self.assertEqual(window._fill_candidate_indexes('B'), [])
 
+    def test_opposite_file_filtered_by_size_is_not_offered_for_fill(self):
+        left = self.write(self.a, 'album.jpg', b'abc')
+        self.write(self.b, 'album.jpg', b'12345')
+        worker = DiffCompareThread([(left, 3)], [], self.a, self.b, size_filtered=True)
+        worker.run()
+        self.assertEqual(worker._result[0]['status'], STATUS_UNVERIFIED)
+        self.assertIn('大小范围', worker._result[0]['reason'])
+        self.assertEqual(build_diff_fill_records(worker._result, self.a, self.b, 'A'), [])
+
+    def test_fill_preparation_can_be_cancelled_after_native_completion(self):
+        self.write(self.a, 'source.jpg')
+        window = self.compare()
+        with patch('diff.FillPlanDialog') as dialog:
+            window._start_fill('A')
+            self.assertTrue(window.fill_prepare_thread.wait(5000))
+            window._cancel_operation()
+            self.app.processEvents()
+            dialog.assert_not_called()
+        self.assertFalse(window._is_busy())
+        self.assertFalse(os.listdir(self.b))
+
+    def test_preflight_reuses_one_source_check_before_confirmation(self):
+        import diff_fill
+        self.write(self.a, 'first.jpg')
+        self.write(self.a, 'second.jpg')
+        window = self.compare()
+        with patch('diff_fill._source_info', wraps=diff_fill._source_info) as check, \
+                patch('fill._source_info', side_effect=AssertionError('duplicate check')), \
+                patch('diff.FillPlanDialog') as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            window._start_fill('A')
+            self.assertTrue(window.fill_prepare_thread.wait(5000))
+            self.app.processEvents()
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(dialog.call_args.args[0]['count'], 2)
+
     def test_scan_parameter_change_invalidates_existing_results(self):
         self.write(self.a, 'a.txt')
         window = self.compare()
@@ -232,6 +268,8 @@ class MergedDiffTests(unittest.TestCase):
         with patch('diff.FillPlanDialog') as dialog, patch('diff.FillCopyThread') as thread:
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             window._start_fill('B')
+            self.assertTrue(window.fill_prepare_thread.wait(5000))
+            self.app.processEvents()
         plan = dialog.call_args.args[0]
         self.assertEqual(plan['source_label'], 'B')
         self.assertEqual(plan['target_label'], 'A')
@@ -256,6 +294,8 @@ class MergedDiffTests(unittest.TestCase):
         with patch('diff.FillPlanDialog') as dialog, patch('diff.FillCopyThread') as worker:
             dialog.return_value.exec.side_effect = close_during_review
             window._start_fill('A')
+            self.assertTrue(window.fill_prepare_thread.wait(5000))
+            self.app.processEvents()
         worker.assert_not_called()
 
 
